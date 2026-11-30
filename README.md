@@ -2,7 +2,8 @@
 
 Benchmark **speculative decoding** in [`llama.cpp`](https://github.com/ggml-org/llama.cpp) across draft lengths and task domains, push results to Hugging Face Hub, and plot dashboards to find the fastest setup for your hardware.
 
-https://github.com/user-attachments/assets/a4938c9c-aaa2-473a-b60a-425375d0d960
+https://github.com/user-attachments/assets/771ae1b8-5b28-4af5-a71e-c80f75fcf209
+
 
 ![Muse-Glimmer-30B speculative decoding benchmark dashboard](./assets/muse-glimmer-30b-dashboard.png)
 
