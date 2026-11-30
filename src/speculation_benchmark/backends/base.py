@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from speculation_benchmark.config import GenerationConfig
+
+
+@dataclass
+class CompletionTimings:
+    """Timing and speculative decoding counters reported by the backend."""
+
+    prompt_n: int = 0
+    predicted_n: int = 0
+    draft_n: int = 0
+    draft_n_accepted: int = 0
+    prompt_ms: float | None = None
+    predicted_ms: float | None = None
+    prompt_per_second: float | None = None
+    predicted_per_second: float | None = None
+
+    @property
+    def acceptance_rate(self) -> float | None:
+        if self.draft_n <= 0:
+            return None
+        return self.draft_n_accepted / self.draft_n
+
+
+@dataclass
+class CompletionResponse:
+    """Normalized completion response from a speculative decoding backend."""
+
+    content: str
+    finish_reason: str | None
+    latency_s: float
+    timings: CompletionTimings
+    raw_usage: dict[str, Any] = field(default_factory=dict)
+
+
+class SpeculationBackend(Protocol):
+    """Protocol implemented by inference backends (local llama.cpp now, HF Jobs later)."""
+
+    def start(self, draft_n_max: int) -> None:
+        """Start or reconfigure the backend for the given draft token count (0 = baseline)."""
+        ...
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        generation: GenerationConfig,
+    ) -> CompletionResponse:
+        """Execute a single OpenAI-format chat completion request and return timings."""
+        ...
+
+    def stop(self) -> None:
+        """Cleanly shut down the backend."""
+        ...
+
+    def gpu_memory_peak_mib(self) -> float | None:
+        """Return peak GPU memory (MiB) observed for the current/most recent sweep step."""
+        ...
+
+    def effective_draft_n_max(self) -> int | None:
+        """Return actual draft_n_max used by the backend (after any block-size clamping)."""
+        ...
+
+    def detected_speculator_file(self) -> str | None:
+        """Return the speculator GGUF filename detected from runtime logs, if any."""
+        ...
+
+    def runtime_metadata(self) -> dict[str, Any]:
+        """Return backend/runtime metadata to record alongside benchmark outputs."""
+        ...

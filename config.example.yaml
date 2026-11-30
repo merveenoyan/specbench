@@ -1,0 +1,56 @@
+# Example configuration for speculation-benchmark (DGX Spark + llama.cpp)
+#
+# Case 1: Single HF repo containing both model and bundled MTP speculator:
+#   model:
+#     model_repo: "org/my-model-with-mtp-GGUF:Q4_K_M"
+#     spec_type: "draft-mtp"
+#
+# Case 2: Main model in one HF repo, speculator in a separate HF repo:
+model:
+  model_repo: "unsloth/Qwen3-32B-GGUF:Q4_K_M"
+  speculator_repo: "unsloth/Qwen3-0.6B-GGUF:Q8_0"
+  # Optional explicit GGUF filenames:
+  # model_file: "Qwen3-32B-Q4_K_M.gguf"
+  # speculator_file: "Qwen3-0.6B-Q8_0.gguf"
+  # Speculator type (draft-simple, draft-eagle3, draft-dflash, draft-mtp, ngram-mod):
+  spec_type: "draft-simple"
+  # Leave no_mmproj: false so llama serve auto-discovers mmproj for multimodal repos.
+  no_mmproj: false
+
+# Preset name ('default'=[0,4,8,12], 'spec-only'=[4,8,12], 'fine'=[0,1,2,4,8,12,16])
+# or an explicit list of integers (include 0 for baseline speedup and extra GPU memory).
+draft_tokens: "default"
+
+suites:
+  - capability: coding
+    # Swap to your own curated JSONL or HF dataset (e.g. "./suites/coding_smoke.jsonl" or "hf:user/my-coding-set")
+    source: "preset:coding"
+    limit: 20
+  - capability: multimodal
+    # Swap to your own curated JSONL or HF dataset (e.g. "./suites/multimodal_smoke.jsonl" or "hf:user/my-mm-set")
+    source: "preset:multimodal"
+    limit: 20
+
+server:
+  llama_cmd: ["llama", "serve"]
+  host: "127.0.0.1"
+  port: 8090
+  ctx_size: 8192
+  n_gpu_layers: "all"
+  flash_attn: "on"
+  parallel: 1
+  extra_args: []
+  startup_timeout_s: 600
+  request_timeout_s: 300
+
+generation:
+  max_tokens: 512
+  temperature: 0.0
+  seed: 42
+
+output:
+  output_dir: "results"
+  hf_dataset_repo: "merve/drafter-bench"
+  private: false
+  append: true
+  dry_run: true

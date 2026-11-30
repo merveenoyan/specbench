@@ -1,0 +1,2 @@
+{"id": "mm_bar_chart", "capability": "multimodal", "images": ["assets/sample_bar_chart.png"], "prompt": "Read the bar chart in the image. List the four quarterly values shown, identify the highest and lowest quarters, and compute the percentage increase from Q1 to Q4."}
+{"id": "mm_diagram", "capability": "multimodal", "images": ["assets/sample_architecture.png"], "prompt": "Describe the data flow shown in this system diagram step by step, naming each box and arrow direction."}
