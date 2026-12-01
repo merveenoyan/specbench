@@ -383,7 +383,7 @@ def test_quantization_detection() -> None:
 
 
 def test_cli_suite_parsing_and_defaults() -> None:
-    from speculation_benchmark.cli import parse_suite_specs
+    from speculation_benchmark.cli import _build_benchmark_config, parse_suite_specs
 
     specs = parse_suite_specs(["coding", "knowledge_work", "custom=suites/coding_smoke.jsonl"], limit=10)
     assert [(s.capability, s.source, s.limit) for s in specs] == [
@@ -391,7 +391,98 @@ def test_cli_suite_parsing_and_defaults() -> None:
         ("knowledge_work", "preset:knowledge-work", 10),
         ("custom", "suites/coding_smoke.jsonl", 10),
     ]
-    assert OutputConfig().hf_dataset_repo == "merve/drafter-bench"
+    default_out = OutputConfig()
+    assert default_out.hf_dataset_repo is None
+    assert default_out.dry_run is False
+    assert default_out.should_publish_to_hub is False
+    assert OutputConfig(hf_dataset_repo="   ").hf_dataset_repo is None
+    assert OutputConfig(hf_dataset_repo="org/bench").should_publish_to_hub is True
+    assert OutputConfig(hf_dataset_repo="org/bench", dry_run=True).should_publish_to_hub is False
+
+    cli_cfg = _build_benchmark_config(
+        config_file=None,
+        model_repo="org/m:Q4_K_M",
+        speculator_repo=None,
+        speculator_file=None,
+        spec_type=None,
+        model_quant=None,
+        speculator_quant=None,
+        no_mmproj=False,
+        draft_tokens=None,
+        suite=None,
+        limit=None,
+        max_tokens=None,
+        temperature=None,
+        hf_dataset=None,
+        output_dir=None,
+        private=False,
+        overwrite=False,
+        dry_run=False,
+        llama_cmd=None,
+        port=None,
+        ctx_size=None,
+        llama_arg=None,
+        run_id=None,
+    )
+    assert cli_cfg.output.hf_dataset_repo is None
+    assert cli_cfg.output.should_publish_to_hub is False
+    assert cli_cfg.generation.max_tokens == 2048
+
+    opt_in_cfg = _build_benchmark_config(
+        config_file=None,
+        model_repo="org/m:Q4_K_M",
+        speculator_repo=None,
+        speculator_file=None,
+        spec_type=None,
+        model_quant=None,
+        speculator_quant=None,
+        no_mmproj=False,
+        draft_tokens=None,
+        suite=None,
+        limit=None,
+        max_tokens=None,
+        temperature=None,
+        hf_dataset="org/my-bench",
+        output_dir=None,
+        private=False,
+        overwrite=False,
+        dry_run=False,
+        llama_cmd=None,
+        port=None,
+        ctx_size=None,
+        llama_arg=None,
+        run_id=None,
+    )
+    assert opt_in_cfg.output.hf_dataset_repo == "org/my-bench"
+    assert opt_in_cfg.output.should_publish_to_hub is True
+
+    blank_cfg = _build_benchmark_config(
+        config_file=None,
+        model_repo="org/m:Q4_K_M",
+        speculator_repo=None,
+        speculator_file=None,
+        spec_type=None,
+        model_quant=None,
+        speculator_quant=None,
+        no_mmproj=False,
+        draft_tokens=None,
+        suite=None,
+        limit=None,
+        max_tokens=None,
+        temperature=None,
+        hf_dataset="   ",
+        output_dir=None,
+        private=False,
+        overwrite=False,
+        dry_run=False,
+        llama_cmd=None,
+        port=None,
+        ctx_size=None,
+        llama_arg=None,
+        run_id=None,
+    )
+    assert blank_cfg.output.hf_dataset_repo is None
+    assert blank_cfg.output.should_publish_to_hub is False
 
 
 def test_runner_auto_detects_and_backfills_speculator_quant(tmp_path: Path) -> None:
@@ -843,8 +934,15 @@ def test_matched_sample_speedup_excludes_failed_samples(tmp_path: Path) -> None:
     assert by_n[4]["samples_ok"] == 1
     assert by_n[4]["samples_failed"] == 1
     assert by_n[4]["matched_samples_vs_baseline"] == 1
+    assert by_n[4]["matched_mean_tps"] == pytest.approx(60.0)
+    assert by_n[4]["matched_pooled_tps"] == pytest.approx(60.0)
+    assert by_n[4]["baseline_matched_mean_tps"] == pytest.approx(50.0)
+    assert by_n[4]["baseline_matched_pooled_tps"] == pytest.approx(50.0)
     assert by_n[4]["speedup_vs_baseline"] == pytest.approx(1.2)
     assert by_n[4]["pooled_speedup_vs_baseline"] == pytest.approx(1.2)
+    assert by_n[4]["matched_pooled_tps"] / by_n[4]["baseline_matched_pooled_tps"] == pytest.approx(
+        by_n[4]["pooled_speedup_vs_baseline"]
+    )
     assert "Matched-sample speedup" in by_n[4]["verification_warnings"]
 
 
@@ -935,6 +1033,129 @@ def test_output_consistency_check_at_temperature_zero_and_nonzero(tmp_path: Path
     assert row_temp["output_exact_match_rate"] is None
     assert row_temp["output_mismatch_count"] is None
     assert "Output consistency mismatch" not in row_temp["verification_warnings"]
+
+
+def test_hf_token_is_never_serialized_or_repr_exposed(tmp_path: Path) -> None:
+    from speculation_benchmark.config import ServerConfig
+
+    secret = "hf_super_secret_token_123456"
+    coding_path, _ = _make_local_suites(tmp_path)
+    cfg = BenchmarkConfig(
+        run_id="test-hf-token-no-serialize",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-mtp"),
+        draft_tokens=[4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        server=ServerConfig(hf_token=secret),
+        output=OutputConfig(output_dir=tmp_path / "out"),
+    )
+
+    # Still available at runtime for env / HfApi usage.
+    assert cfg.server.hf_token == secret
+    assert cfg.model_copy().server.hf_token == secret
+
+    # Never leaked by model_dump / model_dump_json / repr / str.
+    dumped = cfg.model_dump()
+    assert "hf_token" not in dumped["server"]
+    dumped_json_mode = cfg.model_dump(mode="json")
+    assert "hf_token" not in dumped_json_mode["server"]
+    dumped_json_str = cfg.model_dump_json()
+    assert secret not in dumped_json_str
+    assert "hf_token" not in json.loads(dumped_json_str)["server"]
+    assert cfg.server.model_dump(include={"hf_token"}) == {}
+    assert secret not in repr(cfg)
+    assert secret not in str(cfg)
+    assert secret not in repr(cfg.server)
+    assert secret not in str(cfg.server)
+
+    # Never written by to_yaml().
+    import yaml
+
+    yaml_path = tmp_path / "exported.yaml"
+    cfg.to_yaml(yaml_path)
+    yaml_text = yaml_path.read_text(encoding="utf-8")
+    assert secret not in yaml_text
+    assert "hf_token" not in yaml.safe_load(yaml_text)["server"]
+
+    # Still accepted when loading from an input YAML, then omitted on re-export.
+    input_yaml = tmp_path / "input.yaml"
+    input_yaml.write_text(
+        yaml_text.replace("server:\n", f"server:\n  hf_token: {secret}\n", 1),
+        encoding="utf-8",
+    )
+    loaded = BenchmarkConfig.from_yaml(input_yaml)
+    assert loaded.server.hf_token == secret
+    assert "hf_token" not in loaded.model_dump(mode="json")["server"]
+
+    # Never written into run_dir/config.json checkpoint during run_benchmark.
+    result = run_benchmark(cfg, backend=FakeSpeculationBackend(), console=Console(quiet=True))
+    config_json_path = result.output_dir / "config.json"
+    assert config_json_path.exists()
+    config_json_text = config_json_path.read_text(encoding="utf-8")
+    assert secret not in config_json_text
+    assert "hf_token" not in json.loads(config_json_text)["server"]
+
+
+def test_hub_publishing_is_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from speculation_benchmark import publisher
+
+    coding_path, _ = _make_local_suites(tmp_path)
+    pushed_calls: list[tuple[str, str, bool]] = []
+
+    def fake_push_to_hub(
+        self: Dataset,
+        repo_id: str,
+        *,
+        config_name: str,
+        split: str,
+        private: bool,
+        commit_message: str,
+    ) -> Any:
+        pushed_calls.append((repo_id, config_name, private))
+        return type("CommitInfo", (), {"commit_url": f"https://huggingface.co/datasets/{repo_id}/commit/abc"})()
+
+    def fail_load_existing(repo_id: str, config_name: str) -> list[dict[str, Any]]:
+        raise AssertionError("Should not query HF Hub when publishing is disabled")
+
+    monkeypatch.setattr(Dataset, "push_to_hub", fake_push_to_hub)
+    monkeypatch.setattr(publisher, "_try_load_existing_rows", fail_load_existing)
+
+    # 1) Default OutputConfig (hf_dataset_repo=None, dry_run=False) saves locally only and does NOT push.
+    cfg_default = BenchmarkConfig(
+        run_id="test-opt-in-default",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-mtp"),
+        draft_tokens=[4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out"),
+    )
+    res_default = run_benchmark(cfg_default, backend=FakeSpeculationBackend(), console=Console(quiet=True))
+    assert res_default.hub_urls == {}
+    assert pushed_calls == []
+    assert (res_default.output_dir / "summary.parquet").exists()
+    assert (res_default.output_dir / "samples.parquet").exists()
+
+    # 2) Explicit hf_dataset_repo with dry_run=True still skips Hub push.
+    cfg_dry = cfg_default.model_copy(
+        update={
+            "run_id": "test-opt-in-dry-run",
+            "output": OutputConfig(output_dir=tmp_path / "out", hf_dataset_repo="org/bench", dry_run=True),
+        }
+    )
+    res_dry = run_benchmark(cfg_dry, backend=FakeSpeculationBackend(), console=Console(quiet=True))
+    assert res_dry.hub_urls == {}
+    assert pushed_calls == []
+
+    # 3) Explicit hf_dataset_repo with dry_run=False opts in to Hub push.
+    monkeypatch.setattr(publisher, "_try_load_existing_rows", lambda repo_id, config_name: [])
+    cfg_publish = cfg_default.model_copy(
+        update={
+            "run_id": "test-opt-in-publish",
+            "output": OutputConfig(output_dir=tmp_path / "out", hf_dataset_repo="org/bench", private=True),
+        }
+    )
+    res_publish = run_benchmark(cfg_publish, backend=FakeSpeculationBackend(), console=Console(quiet=True))
+    assert pushed_calls == [("org/bench", "summary", True), ("org/bench", "samples", True)]
+    assert set(res_publish.hub_urls.keys()) == {"summary", "samples"}
+
 
 
 

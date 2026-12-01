@@ -71,7 +71,7 @@ specbench run \
   --hf-dataset merve/drafter-bench
 ```
 
-> **Tips:** Pass `--no-mmproj` to skip loading the vision encoder for text-only suites, `--speculator-file <file.gguf>` to pin a specific drafter, or `--dry-run` to save locally under `results/` without pushing to the Hub.
+> **Tips:** Hub publishing is opt-in — omit `--hf-dataset` to save locally under `results/` only (or pass `--dry-run` to skip pushing even when a config sets `hf_dataset_repo`). Pass `--no-mmproj` to skip loading the vision encoder for text-only suites, or `--speculator-file <file.gguf>` to pin a specific drafter.
 
 ### Separate target & drafter repos
 
@@ -148,11 +148,18 @@ When `llama.cpp` clamps a value, `specbench` logs a warning and records both `dr
 
 ## Plotting Results
 
-Generate the 2×2 dashboard (`dashboard.png`) plus standalone charts from a HF Hub dataset or local `results/<run_id>` folder:
+Generate the 2×2 dashboard (`dashboard.png`) plus standalone charts from local results (`results/`, one or more `results/<run_id>` folders, or `summary.parquet`/`summary.json`) or an optional HF Hub dataset:
 
 ```bash
-specbench plot merve/drafter-bench --output-dir ./charts
-specbench plot merve/drafter-bench --model Muse-Glimmer --theme light --format svg
+# Plot all local runs under ./results (default)
+specbench plot
+
+# Plot a single local run or combine multiple local runs
+specbench plot results/<run_id>
+specbench plot results/<run_a> results/<run_b> --output-dir ./charts
+
+# Or plot from a published HF Hub dataset
+specbench plot merve/drafter-bench --model Muse-Glimmer --theme light --format svg --output-dir ./charts
 ```
 
 ## Cloud GPUs via Hugging Face Jobs
@@ -176,7 +183,7 @@ Check hardware flavors with `hf jobs hardware`, preview commands with `--print-c
 
 ## Dataset Output
 
-Runs write local Parquet + JSON checkpoints to `results/<run_id>/` and append to two HF dataset configs (`summary` and `samples`):
+Runs write local Parquet + JSON checkpoints to `results/<run_id>/` and, when `--hf-dataset` is provided, append to two HF dataset configs (`summary` and `samples`):
 
 ```python
 from datasets import load_dataset

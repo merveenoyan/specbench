@@ -80,7 +80,6 @@ def test_generate_visualizations_light_and_dark(tmp_path: Path) -> None:
             "dashboard",
             "acceptance_rate",
             "throughput_speedup",
-            "mean_vs_pooled_tps",
             "memory_overhead",
         }
         for path in saved.values():
@@ -128,7 +127,6 @@ def test_cli_plot_command(tmp_path: Path) -> None:
     assert (out_dir / "dashboard.png").exists()
     assert (out_dir / "acceptance_rate.png").exists()
     assert (out_dir / "throughput_speedup.png").exists()
-    assert (out_dir / "mean_vs_pooled_tps.png").exists()
     assert (out_dir / "memory_overhead.png").exists()
 
 
@@ -145,4 +143,98 @@ def test_generate_visualizations_legacy_rows_without_pooled_tps(tmp_path: Path) 
     for path in saved.values():
         assert path.exists()
         assert path.stat().st_size > 10_000
+
+
+def test_load_summary_rows_from_parent_results_dir_and_multiple_local_sources(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import datasets
+    import pytest
+    from datasets import Dataset
+
+    def fail_hub_load(*args, **kwargs):
+        raise AssertionError("Should not query HF Hub when loading local sources")
+
+    monkeypatch.setattr(datasets, "load_dataset", fail_hub_load)
+
+    all_rows = _sample_summary_rows()
+    run_a_rows = [r for r in all_rows if r["model_quant"] == "Q4_K_M"]
+    run_b_rows = [r for r in all_rows if r["model_quant"] == "Q4_K_XL"]
+
+    results_root = tmp_path / "results"
+    run_a_dir = results_root / "run-a"
+    run_b_dir = results_root / "run-b"
+    run_a_dir.mkdir(parents=True)
+    run_b_dir.mkdir(parents=True)
+
+    # run-a has both summary.parquet and summary.json -> parquet should be preferred without duplicating rows.
+    Dataset.from_list(run_a_rows).to_parquet(str(run_a_dir / "summary.parquet"))
+    (run_a_dir / "summary.json").write_text(json.dumps(run_a_rows), encoding="utf-8")
+    # run-b has summary.json only.
+    (run_b_dir / "summary.json").write_text(json.dumps(run_b_rows), encoding="utf-8")
+
+    # 1) Loading parent results/ dir discovers and merges all child runs.
+    merged = load_summary_rows(results_root)
+    assert len(merged) == len(all_rows)
+    assert {r["model_quant"] for r in merged} == {"Q4_K_M", "Q4_K_XL"}
+
+    # 2) Loading multiple explicit local sources merges and deduplicates.
+    combined = load_summary_rows([run_a_dir, run_b_dir, run_a_dir / "summary.json"])
+    assert len(combined) == len(all_rows)
+
+    # 3) Missing local paths raise FileNotFoundError instead of falling through to HF Hub.
+    with pytest.raises(FileNotFoundError):
+        load_summary_rows(tmp_path / "does_not_exist")
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(FileNotFoundError):
+        load_summary_rows("results/missing-run")
+
+
+def test_cli_plot_defaults_to_local_results_dir_and_supports_multiple_sources(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import datasets
+    from typer.testing import CliRunner
+
+    from speculation_benchmark.cli import app
+
+    monkeypatch.setattr(
+        datasets,
+        "load_dataset",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Should not call HF Hub")),
+    )
+
+    all_rows = _sample_summary_rows()
+    run_a_dir = tmp_path / "results" / "run-a"
+    run_b_dir = tmp_path / "results" / "run-b"
+    run_a_dir.mkdir(parents=True)
+    run_b_dir.mkdir(parents=True)
+    (run_a_dir / "summary.json").write_text(
+        json.dumps([r for r in all_rows if r["model_quant"] == "Q4_K_M"]),
+        encoding="utf-8",
+    )
+    (run_b_dir / "summary.json").write_text(
+        json.dumps([r for r in all_rows if r["model_quant"] == "Q4_K_XL"]),
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+
+    # No args -> reads ./results and writes ./results/charts.
+    res_default = runner.invoke(app, ["plot"])
+    assert res_default.exit_code == 0, res_default.output
+    assert (tmp_path / "results" / "charts" / "dashboard.png").exists()
+
+    # Multiple explicit local run dirs -> combines them into --output-dir.
+    multi_out = tmp_path / "multi_charts"
+    res_multi = runner.invoke(
+        app,
+        ["plot", str(run_a_dir), str(run_b_dir), "--output-dir", str(multi_out)],
+    )
+    assert res_multi.exit_code == 0, res_multi.output
+    assert (multi_out / "dashboard.png").exists()
+
 

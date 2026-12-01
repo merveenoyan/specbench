@@ -1039,10 +1039,13 @@ class LlamaCppServerBackend:
 
         payload: dict[str, Any] = {
             "messages": messages,
-            **generation.resolved_sampling_params(),
+            "max_tokens": generation.max_tokens,
+            "temperature": generation.temperature,
             "stream": False,
             "cache_prompt": self.server.cache_prompt,
         }
+        if generation.seed is not None:
+            payload["seed"] = generation.seed
         if generation.extra_body:
             payload.update(generation.extra_body)
             payload["stream"] = False

@@ -54,7 +54,7 @@ def test_build_remote_specbench_args() -> None:
 
 
 def test_build_hf_jobs_command_with_package_source() -> None:
-    cfg = _sample_cfg()
+    cfg = _sample_cfg(hf_dataset_repo="merve/drafter-bench")
     job = HFJobOptions(
         flavor="l40sx1",
         timeout="2h",
@@ -91,7 +91,7 @@ def test_bundle_local_package_and_inline_command() -> None:
     assert "src/speculation_benchmark/hf_jobs.py" in names
     assert not any("__pycache__" in n or n.endswith(".pyc") for n in names)
 
-    cfg = _sample_cfg()
+    cfg = _sample_cfg(hf_dataset_repo="merve/drafter-bench")
     cmd = build_hf_jobs_command(cfg, HFJobOptions(flavor="a100-large", timeout="3h"))
     assert any(tok.startswith("SPECBENCH_BUNDLE_B64=") for tok in cmd)
     display = format_hf_jobs_command(cmd)
@@ -99,8 +99,17 @@ def test_bundle_local_package_and_inline_command() -> None:
     assert b64 not in display
 
 
-def test_validate_hf_job_rejects_ephemeral_dry_run_and_local_suite() -> None:
-    cfg_dry = _sample_cfg(dry_run=True)
+def test_validate_hf_job_rejects_ephemeral_dry_run_opt_in_and_local_suite() -> None:
+    # Default opt-in config (no hf_dataset_repo) without volumes or --allow-dry-run is rejected.
+    cfg_no_hub = _sample_cfg()
+    with pytest.raises(ValueError, match="opt-in"):
+        validate_hf_job_config(cfg_no_hub, HFJobOptions())
+    # Allowed when a bucket volume is mounted or allow_dry_run=True.
+    validate_hf_job_config(cfg_no_hub, HFJobOptions(volumes=["hf://buckets/merve/out:/out"]))
+    validate_hf_job_config(cfg_no_hub, HFJobOptions(allow_dry_run=True))
+    assert "--hf-dataset" not in build_remote_specbench_args(cfg_no_hub)
+
+    cfg_dry = _sample_cfg(hf_dataset_repo="merve/drafter-bench", dry_run=True)
     with pytest.raises(ValueError, match="ephemeral"):
         validate_hf_job_config(cfg_dry, HFJobOptions())
 
@@ -110,12 +119,12 @@ def test_validate_hf_job_rejects_ephemeral_dry_run_and_local_suite() -> None:
     cfg_local_suite = BenchmarkConfig(
         model=ModelSpec(model_repo="org/model-GGUF:Q4_K_M", spec_type="draft-mtp"),
         suites=[SuiteSpec(capability="coding", source="./my_local_prompts.jsonl")],
-        output=OutputConfig(),
+        output=OutputConfig(hf_dataset_repo="org/bench"),
     )
     with pytest.raises(ValueError, match="local path"):
         validate_hf_job_config(cfg_local_suite, HFJobOptions())
 
-    # Allowed when suite lives inside a mounted volume
+    # Allowed when suite lives inside a mounted volume (even without hf_dataset_repo).
     cfg_mounted_suite = BenchmarkConfig(
         model=ModelSpec(model_repo="org/model-GGUF:Q4_K_M", spec_type="draft-mtp"),
         suites=[SuiteSpec(capability="coding", source="/data/prompts.jsonl")],
@@ -177,3 +186,12 @@ def test_cli_version_flag() -> None:
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0, result.output
     assert "specbench-cli" in result.output
+
+
+def test_config_example_yaml_loads_with_opt_in_hub_publishing() -> None:
+    from pathlib import Path
+
+    example_path = Path(__file__).resolve().parents[1] / "config.example.yaml"
+    cfg = BenchmarkConfig.from_yaml(example_path)
+    assert cfg.output.hf_dataset_repo is None
+    assert cfg.output.should_publish_to_hub is False

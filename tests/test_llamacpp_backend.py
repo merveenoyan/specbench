@@ -216,14 +216,11 @@ def test_backend_complete_against_mock_http_server() -> None:
         assert captured_payloads[0]["max_tokens"] == 64
         assert captured_payloads[0]["temperature"] == 0.0
         assert captured_payloads[0]["seed"] == 7
-        assert captured_payloads[0]["top_p"] == 1.0
-        assert captured_payloads[0]["top_k"] == 0
-        assert captured_payloads[0]["min_p"] == 0.0
-        assert captured_payloads[0]["repeat_penalty"] == 1.0
-        assert captured_payloads[0]["presence_penalty"] == 0.0
-        assert captured_payloads[0]["frequency_penalty"] == 0.0
         assert captured_payloads[0]["stream"] is False
         assert captured_payloads[0]["cache_prompt"] is False
+        # Do not override model/GGUF sampling defaults unless user sets extra_body
+        for key in ("top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty", "frequency_penalty"):
+            assert key not in captured_payloads[0]
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -541,30 +538,6 @@ def test_speculation_activation_chain_clamping_and_silent_fallback() -> None:
     assert mismatch.silent_fallback is True
     assert mismatch.effective_spec_type == "draft-simple"
 
-
-def test_generation_config_resolved_sampling_params() -> None:
-    # Greedy mode explicitly neutralizes llama-server's default top_k/top_p/min_p/penalties.
-    greedy = GenerationConfig(max_tokens=512, temperature=0.0, seed=42)
-    assert greedy.resolved_sampling_params() == {
-        "max_tokens": 512,
-        "temperature": 0.0,
-        "top_p": 1.0,
-        "top_k": 0,
-        "min_p": 0.0,
-        "repeat_penalty": 1.0,
-        "presence_penalty": 0.0,
-        "frequency_penalty": 0.0,
-        "seed": 42,
-    }
-
-    # Explicit overrides at temperature > 0 are forwarded verbatim without forcing greedy defaults.
-    stochastic = GenerationConfig(max_tokens=256, temperature=0.7, top_p=0.9, top_k=40, seed=None)
-    assert stochastic.resolved_sampling_params() == {
-        "max_tokens": 256,
-        "temperature": 0.7,
-        "top_p": 0.9,
-        "top_k": 40,
-    }
 
 
 

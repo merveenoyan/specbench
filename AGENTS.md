@@ -40,7 +40,8 @@ Keep these aligned with upstream `ggml-org/llama.cpp` (`common/arg.cpp`, `common
 `publisher.py` enforces explicit `datasets.Features` so nullable `float64`/`bool` columns (`speedup_vs_baseline`, `speculator_extra_gpu_memory_mib`, `acceptance_rate`, `is_quantized`) never degenerate to Arrow `null` type when a sweep omits `0` or omits `:quant`.
 
 - Always keep `runner.py` row keys and `publisher.py` `SUMMARY_FEATURES` / `SAMPLES_FEATURES` strictly in sync.
-- Default HF target repo is `merve/drafter-bench` (`OutputConfig.hf_dataset_repo`).
+- Hub publishing is opt-in: `OutputConfig.hf_dataset_repo` defaults to `None` (local-only unless explicitly set via `--hf-dataset` or YAML config with `dry_run=False`).
+- `ServerConfig.hf_token` is excluded from serialization and repr (`exclude=True, repr=False`) so tokens are never written to `config.json` or `to_yaml()`.
 - Incremental append deduplicates on:
   - `summary`: `(run_id, capability, draft_n_max)`
   - `samples`: `(run_id, capability, draft_n_max, sample_id)`

@@ -175,7 +175,7 @@ def _build_benchmark_config(
     if temperature is not None:
         cfg.generation.temperature = temperature
     if hf_dataset is not None:
-        cfg.output.hf_dataset_repo = hf_dataset
+        cfg.output.hf_dataset_repo = hf_dataset.strip() or None
     if output_dir is not None:
         cfg.output.output_dir = output_dir
     if private:
@@ -255,7 +255,7 @@ def run_cmd(
     ] = None,
     max_tokens: Annotated[
         Optional[int],
-        typer.Option("--max-tokens", help="Max generated tokens per prompt (default: 512)."),
+        typer.Option("--max-tokens", help="Max generated tokens per prompt (default: 2048)."),
     ] = None,
     temperature: Annotated[
         Optional[float],
@@ -263,7 +263,10 @@ def run_cmd(
     ] = None,
     hf_dataset: Annotated[
         Optional[str],
-        typer.Option("--hf-dataset", help="Target HF dataset repo ID (default: merve/drafter-bench)."),
+        typer.Option(
+            "--hf-dataset",
+            help="Optional target HF dataset repo ID to publish results to (opt-in; omitted = save locally only).",
+        ),
     ] = None,
     output_dir: Annotated[
         Optional[Path],
@@ -279,7 +282,7 @@ def run_cmd(
     ] = False,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Save Parquet/JSON locally without pushing to Hugging Face Hub."),
+        typer.Option("--dry-run", help="Save Parquet/JSON locally without pushing to Hugging Face Hub (overrides --hf-dataset / config)."),
     ] = False,
     llama_cmd: Annotated[
         Optional[str],
@@ -437,7 +440,7 @@ def hf_job_cmd(
     ] = None,
     max_tokens: Annotated[
         Optional[int],
-        typer.Option("--max-tokens", help="Max generated tokens per prompt (default: 512)."),
+        typer.Option("--max-tokens", help="Max generated tokens per prompt (default: 2048)."),
     ] = None,
     temperature: Annotated[
         Optional[float],
@@ -445,7 +448,10 @@ def hf_job_cmd(
     ] = None,
     hf_dataset: Annotated[
         Optional[str],
-        typer.Option("--hf-dataset", help="Target HF dataset repo ID (default: merve/drafter-bench)."),
+        typer.Option(
+            "--hf-dataset",
+            help="Target HF dataset repo ID to publish results to (opt-in; required unless saving to a mounted --volume or passing --allow-dry-run).",
+        ),
     ] = None,
     output_dir: Annotated[
         Optional[Path],
@@ -461,7 +467,7 @@ def hf_job_cmd(
     ] = False,
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Skip HF Hub push (requires --volume or --allow-dry-run)."),
+        typer.Option("--dry-run", help="Skip HF Hub push even if hf_dataset_repo is set (requires --volume or --allow-dry-run)."),
     ] = False,
     ctx_size: Annotated[
         Optional[int],
@@ -583,12 +589,15 @@ def inspect_suite_cmd(
 
 @app.command("plot")
 def plot_cmd(
-    source: Annotated[
-        str,
+    sources: Annotated[
+        Optional[list[str]],
         typer.Argument(
-            help="Local run dir, summary.parquet, summary.json, or HF dataset repo (default: merve/drafter-bench).",
+            help=(
+                "Local results dir, run dir(s), summary.parquet / summary.json file(s), "
+                "or HF dataset repo (default: results)."
+            ),
         ),
-    ] = "merve/drafter-bench",
+    ] = None,
     output_dir: Annotated[
         Optional[Path],
         typer.Option("--output-dir", "-o", help="Directory to save generated charts (default: <source>/charts or ./charts)."),
@@ -624,20 +633,27 @@ def plot_cmd(
     if fmt not in {"png", "svg"}:
         raise typer.BadParameter("--format must be 'png' or 'svg'.")
 
+    resolved_sources = sources if sources else ["results"]
     cap_list = [c.strip() for c in capabilities.split(",") if c.strip()] if capabilities else None
     run_list = [r.strip() for r in run_ids.split(",") if r.strip()] if run_ids else None
 
-    rows = load_summary_rows(
-        source,
-        model_filter=model,
-        capabilities=cap_list,
-        run_ids=run_list,
-    )
+    try:
+        rows = load_summary_rows(
+            resolved_sources,
+            model_filter=model,
+            capabilities=cap_list,
+            run_ids=run_list,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
     if output_dir is None:
-        src_path = Path(source)
-        if src_path.exists():
-            output_dir = (src_path if src_path.is_dir() else src_path.parent) / "charts"
+        if len(resolved_sources) == 1:
+            src_path = Path(resolved_sources[0]).expanduser()
+            if src_path.exists():
+                output_dir = (src_path if src_path.is_dir() else src_path.parent) / "charts"
+            else:
+                output_dir = Path("charts")
         else:
             output_dir = Path("charts")
 

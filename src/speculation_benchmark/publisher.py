@@ -38,8 +38,12 @@ SAMPLES_FEATURES = Features(
         "finish_reason": Value("string"),
         "output_sha256": Value("string"),
         "output_chars": Value("int64"),
+        "output_repetition_ratio": Value("float64"),
+        "is_degenerate_output": Value("bool"),
         "matches_baseline_output": Value("bool"),
         "output_common_prefix_ratio": Value("float64"),
+        "predicted_tokens_delta_vs_baseline": Value("int64"),
+        "finish_reason_matches_baseline": Value("bool"),
         "prompt_tokens": Value("int64"),
         "cached_prompt_tokens": Value("int64"),
         "predicted_tokens": Value("int64"),
@@ -87,6 +91,10 @@ SUMMARY_FEATURES = Features(
         "output_exact_match_rate": Value("float64"),
         "output_mismatch_count": Value("int64"),
         "mean_output_common_prefix_ratio": Value("float64"),
+        "mean_abs_token_delta_vs_baseline": Value("float64"),
+        "finish_reason_mismatch_count": Value("int64"),
+        "mean_output_repetition_ratio": Value("float64"),
+        "degenerate_output_count": Value("int64"),
         "total_prompt_tokens": Value("int64"),
         "total_cached_prompt_tokens": Value("int64"),
         "total_predicted_tokens": Value("int64"),
@@ -99,6 +107,10 @@ SUMMARY_FEATURES = Features(
         "avg_predicted_per_second": Value("float64"),
         "mean_tps": Value("float64"),
         "pooled_tps": Value("float64"),
+        "matched_mean_tps": Value("float64"),
+        "matched_pooled_tps": Value("float64"),
+        "baseline_matched_mean_tps": Value("float64"),
+        "baseline_matched_pooled_tps": Value("float64"),
         "avg_latency_s": Value("float64"),
         "speedup_vs_baseline": Value("float64"),
         "pooled_speedup_vs_baseline": Value("float64"),
@@ -179,11 +191,14 @@ def publish_results(
     console.print(f"Saved local Parquet artifacts to [bold]{run_dir}[/bold]")
 
     hub_urls: dict[str, str] = {}
-    if output.dry_run or not output.hf_dataset_repo:
+    if not output.should_publish_to_hub:
         if output.dry_run:
             console.print("Dry run enabled: skipping Hugging Face Hub push.")
+        else:
+            console.print("Hub publishing not enabled (no --hf-dataset configured); saved locally only.")
         return hub_urls
 
+    assert output.hf_dataset_repo is not None
     repo_id = output.hf_dataset_repo
     final_summary_rows = summary_rows
     final_sample_rows = sample_rows

@@ -135,6 +135,44 @@ def _common_prefix_ratio(text_a: str, text_b: str) -> float:
     return prefix_len / max_len
 
 
+def _extract_diff_snippet(
+    text_a: str,
+    text_b: str,
+    *,
+    context_chars: int = 120,
+) -> tuple[int, str, str]:
+    """Return `(first_diff_char, snippet_a, snippet_b)` centered around the first divergence."""
+    limit = min(len(text_a), len(text_b))
+    diff_idx = 0
+    while diff_idx < limit and text_a[diff_idx] == text_b[diff_idx]:
+        diff_idx += 1
+    start = max(0, diff_idx - context_chars)
+    end_a = min(len(text_a), diff_idx + context_chars)
+    end_b = min(len(text_b), diff_idx + context_chars)
+    return diff_idx, text_a[start:end_a], text_b[start:end_b]
+
+
+def _compute_repetition_ratio(text: str, *, ngram_size: int = 8) -> float:
+    """Fraction of sliding word n-grams that are repeats (0.0 = all unique, approaches 1.0 in loops)."""
+    words = text.split()
+    total = len(words) - ngram_size + 1
+    if total <= 0:
+        return 0.0
+    ngrams = [tuple(words[i : i + ngram_size]) for i in range(total)]
+    return 1.0 - (len(set(ngrams)) / total)
+
+
+def _is_degenerate_repetition(
+    text: str,
+    repetition_ratio: float,
+    *,
+    min_chars: int = 200,
+    threshold: float = 0.35,
+) -> bool:
+    """Return True when a substantial generation exhibits strong n-gram looping."""
+    return len(text) >= min_chars and repetition_ratio >= threshold
+
+
 def _replace_warning_prefix(existing: str, prefix: str, new_msg: str | None) -> str:
     """Idempotently replace any semicolon-delimited warning starting with `prefix`."""
     parts = [p.strip() for p in existing.split(";") if p.strip() and not p.strip().startswith(prefix)]
@@ -189,6 +227,20 @@ def aggregate_summary_row(
 
     warnings: list[str] = list(speculation_status.warnings) if speculation_status is not None else []
     silent_fallback = bool(speculation_status.silent_fallback) if speculation_status is not None else False
+
+    rep_ratios = [
+        float(row["output_repetition_ratio"])
+        for row in ok_rows
+        if row.get("output_repetition_ratio") is not None
+    ]
+    mean_rep_ratio = statistics.mean(rep_ratios) if rep_ratios else None
+    degenerate_count = sum(1 for row in ok_rows if row.get("is_degenerate_output"))
+    if degenerate_count > 0:
+        rep_str = f"{mean_rep_ratio:.1%}" if mean_rep_ratio is not None else "n/a"
+        warnings.append(
+            f"Degenerate repetition detected: {degenerate_count}/{len(ok_rows)} OK sample(s) "
+            f"showed strong 8-gram looping (mean repeat ratio={rep_str})."
+        )
 
     if draft_n_max > 0:
         multi_token_ok = [row for row in ok_rows if int(row["predicted_tokens"]) > 1]
@@ -256,6 +308,10 @@ def aggregate_summary_row(
         "output_exact_match_rate": None,
         "output_mismatch_count": None,
         "mean_output_common_prefix_ratio": None,
+        "mean_abs_token_delta_vs_baseline": None,
+        "finish_reason_mismatch_count": None,
+        "mean_output_repetition_ratio": mean_rep_ratio,
+        "degenerate_output_count": degenerate_count,
         "total_prompt_tokens": total_prompt,
         "total_cached_prompt_tokens": total_cached_prompt,
         "total_predicted_tokens": total_predicted,
@@ -268,6 +324,10 @@ def aggregate_summary_row(
         "avg_predicted_per_second": mean_tps,
         "mean_tps": mean_tps,
         "pooled_tps": pooled_tps,
+        "matched_mean_tps": None,
+        "matched_pooled_tps": None,
+        "baseline_matched_mean_tps": None,
+        "baseline_matched_pooled_tps": None,
         "avg_latency_s": statistics.mean(latencies) if latencies else None,
         "speedup_vs_baseline": None,
         "pooled_speedup_vs_baseline": None,
@@ -283,8 +343,12 @@ def attach_baseline_metrics(
     sample_rows: list[dict[str, Any]] | None = None,
     *,
     outputs_by_key: dict[tuple[str, int, str], str] | None = None,
-) -> None:
-    """Populate matched-sample speedups, temperature=0 output consistency, and memory overhead vs draft_n_max == 0."""
+) -> list[dict[str, Any]]:
+    """Populate matched-sample speedups, length/finish parity, temperature=0 output consistency,
+    and memory overhead vs draft_n_max == 0.
+
+    Returns a list of structured output diff records for any temperature == 0.0 mismatches.
+    """
     baseline_tps_by_cap: dict[str, float] = {}
     baseline_pooled_tps_by_cap: dict[str, float] = {}
     baseline_caps: set[str] = set()
@@ -312,6 +376,8 @@ def attach_baseline_metrics(
                 key = (str(srow["capability"]), int(srow["draft_n_max"]))
                 ok_by_slice.setdefault(key, {})[str(srow["sample_id"])] = srow
 
+    output_diffs: list[dict[str, Any]] = []
+
     for row in summary_rows:
         cap = str(row["capability"])
         draft_n = int(row["draft_n_max"])
@@ -327,6 +393,10 @@ def attach_baseline_metrics(
                 spec_matched = [spec_map[sid] for sid in matched_ids]
                 base_mean, base_pooled, _ = _compute_tps_metrics(base_matched)
                 spec_mean, spec_pooled, _ = _compute_tps_metrics(spec_matched)
+                row["matched_mean_tps"] = spec_mean
+                row["matched_pooled_tps"] = spec_pooled
+                row["baseline_matched_mean_tps"] = base_mean
+                row["baseline_matched_pooled_tps"] = base_pooled
                 row["speedup_vs_baseline"] = (
                     float(spec_mean) / float(base_mean)
                     if base_mean and base_mean > 0 and spec_mean is not None
@@ -338,6 +408,10 @@ def attach_baseline_metrics(
                     else None
                 )
             else:
+                row["matched_mean_tps"] = None
+                row["matched_pooled_tps"] = None
+                row["baseline_matched_mean_tps"] = None
+                row["baseline_matched_pooled_tps"] = None
                 row["speedup_vs_baseline"] = None
                 row["pooled_speedup_vs_baseline"] = None
 
@@ -353,9 +427,46 @@ def attach_baseline_metrics(
                 match_warn,
             )
 
+            # Length and finish_reason parity against baseline for all matched speculative samples.
+            parity_warn: str | None = None
+            temp = row.get("temperature")
+            if draft_n > 0 and matched_ids:
+                abs_token_deltas: list[int] = []
+                finish_mismatches = 0
+                for sid in matched_ids:
+                    base_s = base_map[sid]
+                    spec_s = spec_map[sid]
+                    delta = int(spec_s.get("predicted_tokens") or 0) - int(base_s.get("predicted_tokens") or 0)
+                    finish_match = str(spec_s.get("finish_reason") or "") == str(base_s.get("finish_reason") or "")
+                    spec_s["predicted_tokens_delta_vs_baseline"] = delta
+                    spec_s["finish_reason_matches_baseline"] = finish_match
+                    abs_token_deltas.append(abs(delta))
+                    if not finish_match:
+                        finish_mismatches += 1
+                mean_abs_delta = statistics.mean(abs_token_deltas) if abs_token_deltas else None
+                row["mean_abs_token_delta_vs_baseline"] = mean_abs_delta
+                row["finish_reason_mismatch_count"] = finish_mismatches
+                if finish_mismatches > 0 or (
+                    temp is not None and float(temp) == 0.0 and mean_abs_delta is not None and mean_abs_delta > 0
+                ):
+                    delta_str = f"{mean_abs_delta:.1f}" if mean_abs_delta is not None else "n/a"
+                    parity_warn = (
+                        f"Output length/finish parity: finish_reason differed on "
+                        f"{finish_mismatches}/{len(matched_ids)} sample(s), "
+                        f"mean |token delta|={delta_str} vs baseline."
+                    )
+            else:
+                row["mean_abs_token_delta_vs_baseline"] = None
+                row["finish_reason_mismatch_count"] = None
+
+            row["verification_warnings"] = _replace_warning_prefix(
+                str(row.get("verification_warnings") or ""),
+                "Output length/finish parity:",
+                parity_warn,
+            )
+
             # Output consistency check against baseline when temperature == 0.0.
             consistency_warn: str | None = None
-            temp = row.get("temperature")
             if draft_n > 0 and temp is not None and float(temp) == 0.0 and matched_ids:
                 exact_matches = 0
                 mismatched_ids: list[str] = []
@@ -380,6 +491,28 @@ def attach_baseline_metrics(
                         exact_matches += 1
                     else:
                         mismatched_ids.append(sid)
+                        if base_text is not None and spec_text is not None:
+                            first_diff_char, base_snip, spec_snip = _extract_diff_snippet(base_text, spec_text)
+                        else:
+                            first_diff_char, base_snip, spec_snip = 0, "", ""
+                        output_diffs.append(
+                            {
+                                "run_id": row.get("run_id"),
+                                "capability": cap,
+                                "draft_n_max": draft_n,
+                                "sample_id": sid,
+                                "baseline_chars": int(base_s.get("output_chars") or 0),
+                                "spec_chars": int(spec_s.get("output_chars") or 0),
+                                "baseline_tokens": int(base_s.get("predicted_tokens") or 0),
+                                "spec_tokens": int(spec_s.get("predicted_tokens") or 0),
+                                "baseline_finish_reason": str(base_s.get("finish_reason") or ""),
+                                "spec_finish_reason": str(spec_s.get("finish_reason") or ""),
+                                "common_prefix_ratio": ratio,
+                                "first_diff_char": first_diff_char,
+                                "baseline_snippet": base_snip,
+                                "spec_snippet": spec_snip,
+                            }
+                        )
 
                 mismatches = len(mismatched_ids)
                 mean_prefix = statistics.mean(prefix_ratios) if prefix_ratios else None
@@ -394,7 +527,7 @@ def attach_baseline_metrics(
                     consistency_warn = (
                         f"Output consistency mismatch at temperature=0: {mismatches}/{len(matched_ids)} "
                         f"matched sample(s) differed from baseline "
-                        f"(mean prefix match={prefix_str}; sample_ids={preview_ids})."
+                        f"(mean prefix match={prefix_str}, sample_ids={preview_ids})."
                     )
             else:
                 row["output_exact_match_rate"] = None
@@ -423,6 +556,8 @@ def attach_baseline_metrics(
         if baseline_gpu_mib is not None and isinstance(mem, (int, float)):
             row["speculator_extra_gpu_memory_mib"] = float(mem) - baseline_gpu_mib
 
+    return output_diffs
+
 
 # Backwards-compatible alias
 attach_baseline_speedups = attach_baseline_metrics
@@ -433,6 +568,7 @@ def _write_checkpoint(
     summary_rows: list[dict[str, Any]],
     sample_rows: list[dict[str, Any]],
     config: BenchmarkConfig,
+    output_diffs: list[dict[str, Any]] | None = None,
 ) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "config.json").write_text(
@@ -447,6 +583,9 @@ def _write_checkpoint(
         json.dumps(sample_rows, indent=2),
         encoding="utf-8",
     )
+    if output_diffs:
+        lines = [json.dumps(d, ensure_ascii=False) for d in output_diffs]
+        (run_dir / "output_diffs.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def render_summary_table(summary_rows: list[dict[str, Any]], console: Console) -> None:
@@ -458,7 +597,6 @@ def render_summary_table(summary_rows: list[dict[str, Any]], console: Console) -
     table.add_column("Accept Rate", justify="right", style="green")
     table.add_column("Accepted / Drafted", justify="right")
     table.add_column("Mean tok/s", justify="right")
-    table.add_column("Pooled tok/s", justify="right")
     table.add_column("Speedup", justify="right")
     table.add_column("Peak GPU (MiB)", justify="right")
     table.add_column("Extra GPU (MiB)", justify="right")
@@ -470,18 +608,8 @@ def render_summary_table(summary_rows: list[dict[str, Any]], console: Console) -
         if mean_val is None:
             mean_val = row.get("avg_predicted_per_second")
         mean_tps = f"{mean_val:.2f}" if mean_val is not None else "n/a"
-        pooled_val = row.get("pooled_tps")
-        pooled_tps = f"{pooled_val:.2f}" if pooled_val is not None else "n/a"
         mean_spd = row.get("speedup_vs_baseline")
-        pooled_spd = row.get("pooled_speedup_vs_baseline")
-        if pooled_spd is not None and mean_spd is not None and abs(pooled_spd - mean_spd) >= 0.01:
-            spd = f"{pooled_spd:.2f}x (m:{mean_spd:.2f}x)"
-        elif pooled_spd is not None:
-            spd = f"{pooled_spd:.2f}x"
-        elif mean_spd is not None:
-            spd = f"{mean_spd:.2f}x"
-        else:
-            spd = "n/a"
+        spd = f"{mean_spd:.2f}x" if mean_spd is not None else "n/a"
         peak_gpu = f"{row['gpu_memory_peak_mib']:.0f}" if row.get("gpu_memory_peak_mib") is not None else "n/a"
         extra_gpu = (
             f"{row['speculator_extra_gpu_memory_mib']:+.0f}"
@@ -506,6 +634,11 @@ def render_summary_table(summary_rows: list[dict[str, Any]], console: Console) -
         if int(row.get("output_mismatch_count") or 0) > 0:
             matched = row.get("matched_samples_vs_baseline") or row.get("samples_ok") or 0
             flags.append(f"[yellow]OUTPUT_DIFF({row['output_mismatch_count']}/{matched})[/yellow]")
+        if int(row.get("finish_reason_mismatch_count") or 0) > 0:
+            matched = row.get("matched_samples_vs_baseline") or row.get("samples_ok") or 0
+            flags.append(f"[yellow]FINISH_DIFF({row['finish_reason_mismatch_count']}/{matched})[/yellow]")
+        if int(row.get("degenerate_output_count") or 0) > 0:
+            flags.append(f"[yellow]LOOP({row['degenerate_output_count']}/{row.get('samples_ok') or 0})[/yellow]")
         if eff_n is not None and eff_n != row["draft_n_max"]:
             flags.append("[yellow]CLAMPED[/yellow]")
         status_label = ", ".join(flags) if flags else "[green]OK[/green]"
@@ -518,7 +651,6 @@ def render_summary_table(summary_rows: list[dict[str, Any]], console: Console) -
             acc,
             f"{row['total_draft_n_accepted']}/{row['total_draft_n']}",
             mean_tps,
-            pooled_tps,
             spd,
             peak_gpu,
             extra_gpu,
@@ -680,6 +812,8 @@ def run_benchmark(
                             )
                             full_output = resp.full_output
                             output_sha256 = hashlib.sha256(full_output.encode("utf-8")).hexdigest()
+                            rep_ratio = _compute_repetition_ratio(full_output)
+                            is_degen = _is_degenerate_repetition(full_output, rep_ratio)
                             if sample_ok:
                                 outputs_by_key[(capability, int(draft_n_max), sample.sample_id)] = full_output
                             row = {
@@ -710,8 +844,12 @@ def run_benchmark(
                                 "finish_reason": resp.finish_reason or "",
                                 "output_sha256": output_sha256,
                                 "output_chars": len(full_output),
+                                "output_repetition_ratio": rep_ratio,
+                                "is_degenerate_output": is_degen,
                                 "matches_baseline_output": None,
                                 "output_common_prefix_ratio": None,
+                                "predicted_tokens_delta_vs_baseline": None,
+                                "finish_reason_matches_baseline": None,
                                 "prompt_tokens": int(timings.prompt_n),
                                 "cached_prompt_tokens": int(timings.cache_n),
                                 "predicted_tokens": int(timings.predicted_n),
@@ -757,8 +895,12 @@ def run_benchmark(
                                 "finish_reason": "",
                                 "output_sha256": "",
                                 "output_chars": 0,
+                                "output_repetition_ratio": None,
+                                "is_degenerate_output": False,
                                 "matches_baseline_output": None,
                                 "output_common_prefix_ratio": None,
+                                "predicted_tokens_delta_vs_baseline": None,
+                                "finish_reason_matches_baseline": None,
                                 "prompt_tokens": 0,
                                 "cached_prompt_tokens": 0,
                                 "predicted_tokens": 0,
@@ -802,7 +944,7 @@ def run_benchmark(
             for srow in step_summary_rows:
                 srow["gpu_memory_peak_mib"] = step_peak_gpu
 
-            attach_baseline_metrics(
+            output_diffs = attach_baseline_metrics(
                 all_summary_rows,
                 all_sample_rows,
                 outputs_by_key=outputs_by_key,
@@ -813,7 +955,13 @@ def run_benchmark(
                         f"  [yellow]Output consistency warning:[/yellow] capability={srow['capability']} "
                         f"at draft_n_max={draft_n_max}: {srow['verification_warnings']}"
                     )
-            _write_checkpoint(run_dir, all_summary_rows, all_sample_rows, config)
+            _write_checkpoint(
+                run_dir,
+                all_summary_rows,
+                all_sample_rows,
+                config,
+                output_diffs=output_diffs,
+            )
             if on_step_complete is not None:
                 on_step_complete(draft_n_max, step_summary_rows)
     finally:

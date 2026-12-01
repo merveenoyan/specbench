@@ -73,16 +73,18 @@ def validate_hf_job_config(cfg: BenchmarkConfig, job: HFJobOptions) -> None:
     """Fail fast locally before launching a paid cloud GPU job."""
     mount_paths = _extract_mount_paths(job.volumes)
 
-    if cfg.output.dry_run and not job.allow_dry_run and not mount_paths:
+    if not cfg.output.should_publish_to_hub and not job.allow_dry_run and not mount_paths:
+        if cfg.output.dry_run:
+            raise ValueError(
+                "HF Jobs containers are ephemeral: --dry-run would discard all results on exit. "
+                "Drop --dry-run and pass --hf-dataset <user/repo>, mount a bucket via --volume hf://buckets/<user>/<bucket>:/out, "
+                "or pass --allow-dry-run to override."
+            )
         raise ValueError(
-            "HF Jobs containers are ephemeral: --dry-run would discard all results on exit. "
-            "Drop --dry-run to push to --hf-dataset, mount a bucket via --volume hf://buckets/<user>/<bucket>:/out, "
+            "HF Jobs containers are ephemeral and Hub publishing is opt-in: "
+            "pass --hf-dataset <user/repo> to publish results to Hugging Face Hub, "
+            "mount a bucket via --volume hf://buckets/<user>/<bucket>:/out, "
             "or pass --allow-dry-run to override."
-        )
-
-    if not cfg.output.dry_run and not cfg.output.hf_dataset_repo:
-        raise ValueError(
-            "Provide --hf-dataset <user/repo> so results are persisted to Hugging Face Hub from the Job."
         )
 
     for s in cfg.suites:
@@ -259,7 +261,7 @@ def build_hf_jobs_command(
 
     plot_snippet = ""
     if job.plot_dir:
-        plot_src = cfg.output.hf_dataset_repo if not cfg.output.dry_run and cfg.output.hf_dataset_repo else str(cfg.output.output_dir)
+        plot_src = cfg.output.hf_dataset_repo if cfg.output.should_publish_to_hub else str(cfg.output.output_dir)
         plot_cmd_parts = ["plot", plot_src, "--output-dir", job.plot_dir]
         if cfg.run_id:
             plot_cmd_parts.extend(["--run-ids", cfg.run_id])
@@ -357,6 +359,12 @@ def submit_hf_job(
     resolved_pkg_source = resolve_hf_job_package_source(job.package_source, repo_root=repo_root)
     pkg_desc = resolved_pkg_source or "inline local package bundle"
     suites_desc = ", ".join(f"{s.capability} ({s.limit or 'all'})" for s in cfg.suites)
+    if cfg.output.should_publish_to_hub:
+        hf_dataset_desc = cfg.output.hf_dataset_repo
+    elif cfg.output.dry_run and cfg.output.hf_dataset_repo:
+        hf_dataset_desc = f"{cfg.output.hf_dataset_repo} (dry-run; skipped)"
+    else:
+        hf_dataset_desc = "(none / local only)"
     summary_lines = [
         f"[bold]Model:[/bold]      {cfg.model.model_repo}  (spec_type={cfg.model.resolved_spec_type})",
         f"[bold]Flavor:[/bold]     {job.flavor}   [bold]Timeout:[/bold] {job.timeout}   [bold]Detach:[/bold] {job.detach}",
@@ -364,7 +372,7 @@ def submit_hf_job(
         f"[bold]Package:[/bold]    {pkg_desc}",
         f"[bold]Draft N:[/bold]    {cfg.draft_tokens}",
         f"[bold]Suites:[/bold]     {suites_desc}",
-        f"[bold]HF Dataset:[/bold] {cfg.output.hf_dataset_repo or '(none / dry-run)'}",
+        f"[bold]HF Dataset:[/bold] {hf_dataset_desc}",
     ]
     if job.volumes:
         summary_lines.append(f"[bold]Volumes:[/bold]    {', '.join(job.volumes)}")

@@ -44,13 +44,14 @@ server:
   request_timeout_s: 300
 
 generation:
-  max_tokens: 512
+  max_tokens: 2048
   temperature: 0.0
   seed: 42
 
 output:
   output_dir: "results"
-  hf_dataset_repo: "merve/drafter-bench"
+  # Hub publishing is opt-in: set hf_dataset_repo (e.g. "<your-username>/drafter-bench") to push results.
+  hf_dataset_repo: null
   private: false
   append: true
-  dry_run: true
+  dry_run: false
