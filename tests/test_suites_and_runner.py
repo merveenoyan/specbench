@@ -9,7 +9,11 @@ from PIL import Image
 import pytest
 from rich.console import Console
 
-from speculation_benchmark.backends.base import CompletionResponse, CompletionTimings
+from speculation_benchmark.backends.base import (
+    CompletionResponse,
+    CompletionTimings,
+    SpeculationStatus,
+)
 from speculation_benchmark.config import (
     BenchmarkConfig,
     GenerationConfig,
@@ -18,7 +22,7 @@ from speculation_benchmark.config import (
     SuiteSpec,
 )
 from speculation_benchmark.publisher import build_datasets, merge_rows_dedup
-from speculation_benchmark.runner import run_benchmark
+from speculation_benchmark.runner import BaselineIsolationError, WARMUP_MESSAGES, run_benchmark
 from speculation_benchmark.suites.loaders import load_suite
 
 
@@ -29,12 +33,22 @@ class FakeSpeculationBackend:
         self,
         max_effective_draft: int | None = None,
         detected_speculator_file: str | None = None,
+        *,
+        cache_n: int = 0,
+        baseline_leak_draft_n: int = 0,
+        force_zero_draft_n: bool = False,
+        spec_status_override: SpeculationStatus | None = None,
     ) -> None:
         self.started_draft_ns: list[int] = []
+        self.completed_requests: list[tuple[int, list[dict[str, Any]]]] = []
         self.current_draft_n: int = 0
         self.stop_calls: int = 0
         self.max_effective_draft = max_effective_draft
         self._detected_speculator_file = detected_speculator_file
+        self.cache_n = cache_n
+        self.baseline_leak_draft_n = baseline_leak_draft_n
+        self.force_zero_draft_n = force_zero_draft_n
+        self._spec_status_override = spec_status_override
 
     def start(self, draft_n_max: int) -> None:
         self.current_draft_n = draft_n_max
@@ -50,11 +64,17 @@ class FakeSpeculationBackend:
             return None
         return self._detected_speculator_file
 
+    def speculation_status(self) -> SpeculationStatus | None:
+        if self.current_draft_n == 0:
+            return None
+        return self._spec_status_override
+
     def complete(
         self,
         messages: list[dict[str, Any]],
         generation: GenerationConfig,
     ) -> CompletionResponse:
+        self.completed_requests.append((self.current_draft_n, messages))
         user_content = messages[-1]["content"]
         is_mm = isinstance(user_content, list)
 
@@ -66,8 +86,9 @@ class FakeSpeculationBackend:
                 timings=CompletionTimings(
                     prompt_n=50,
                     predicted_n=100,
-                    draft_n=0,
+                    draft_n=self.baseline_leak_draft_n,
                     draft_n_accepted=0,
+                    cache_n=self.cache_n,
                     prompt_ms=20.0,
                     predicted_ms=1000.0,
                     prompt_per_second=2500.0,
@@ -78,9 +99,9 @@ class FakeSpeculationBackend:
         # Simulate higher acceptance on coding than multimodal, decaying with draft_n_max.
         base_rate = 0.85 if not is_mm else 0.65
         rate = max(0.2, base_rate - 0.03 * self.current_draft_n)
-        draft_n = 100
-        accepted = round(draft_n * rate)
-        speedup = 1.0 + (accepted / draft_n) * 0.8
+        draft_n = 0 if self.force_zero_draft_n else 100
+        accepted = 0 if self.force_zero_draft_n else round(draft_n * rate)
+        speedup = 1.0 if draft_n == 0 else (1.0 + (accepted / draft_n) * 0.8)
 
         return CompletionResponse(
             content="speculative response",
@@ -91,6 +112,7 @@ class FakeSpeculationBackend:
                 predicted_n=100,
                 draft_n=draft_n,
                 draft_n_accepted=accepted,
+                cache_n=self.cache_n,
                 prompt_ms=20.0,
                 predicted_ms=1000.0 / speedup,
                 prompt_per_second=2500.0,
@@ -521,6 +543,400 @@ def test_hf_source_query_params_and_multiconfig_error(monkeypatch: pytest.Monkey
     )
     assert seen == [("openai/gsm8k", "main", "train[:2]")]
     assert samples[0].messages == [{"role": "user", "content": "What is 19 * 23?"}]
+
+
+def test_runner_executes_one_unmeasured_warmup_per_restart(tmp_path: Path) -> None:
+    coding_path, mm_path = _make_local_suites(tmp_path)
+    cfg = BenchmarkConfig(
+        run_id="test-warmup",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash"),
+        draft_tokens=[0, 4, 8],
+        suites=[
+            SuiteSpec(capability="coding", source=str(coding_path), limit=2),
+            SuiteSpec(capability="multimodal", source=str(mm_path), limit=2),
+        ],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+
+    backend = FakeSpeculationBackend()
+    result = run_benchmark(cfg, backend=backend, console=Console(quiet=True))
+
+    # 3 restarts * (1 warmup + 4 measured samples) = 15 total calls; only 12 recorded.
+    assert len(result.sample_rows) == 12
+    assert len(backend.completed_requests) == 15
+    for idx, expected_n in enumerate([0, 4, 8]):
+        req_n, req_msgs = backend.completed_requests[idx * 5]
+        assert req_n == expected_n
+        assert req_msgs == WARMUP_MESSAGES
+
+
+def test_runner_computes_distinct_mean_and_pooled_tps(tmp_path: Path) -> None:
+    coding_path, _ = _make_local_suites(tmp_path)
+
+    class VariableLengthBackend(FakeSpeculationBackend):
+        """Returns 100 tok @ 100 tok/s (1s) for sample 1 and 400 tok @ 50 tok/s (8s) for sample 2."""
+
+        def complete(
+            self,
+            messages: list[dict[str, Any]],
+            generation: GenerationConfig,
+        ) -> CompletionResponse:
+            self.completed_requests.append((self.current_draft_n, messages))
+            if messages == WARMUP_MESSAGES:
+                return CompletionResponse(
+                    content="OK",
+                    finish_reason="stop",
+                    latency_s=0.1,
+                    timings=CompletionTimings(prompt_n=5, predicted_n=2, draft_n=0, draft_n_accepted=0),
+                )
+            prompt = str(messages[-1]["content"])
+            mult = 1.0 if self.current_draft_n == 0 else 1.5
+            if "quicksort" in prompt:
+                tokens, tps = 100, 100.0 * mult
+            else:
+                tokens, tps = 400, 50.0 * mult
+            pred_ms = (tokens / tps) * 1000.0
+            return CompletionResponse(
+                content="code",
+                finish_reason="stop",
+                latency_s=pred_ms / 1000.0,
+                timings=CompletionTimings(
+                    prompt_n=20,
+                    predicted_n=tokens,
+                    draft_n=0 if self.current_draft_n == 0 else 80,
+                    draft_n_accepted=0 if self.current_draft_n == 0 else 60,
+                    prompt_ms=10.0,
+                    predicted_ms=pred_ms,
+                    prompt_per_second=2000.0,
+                    predicted_per_second=tps,
+                ),
+            )
+
+    cfg = BenchmarkConfig(
+        run_id="test-mean-vs-pooled-tps",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash"),
+        draft_tokens=[0, 4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=2)],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+
+    result = run_benchmark(cfg, backend=VariableLengthBackend(), console=Console(quiet=True))
+    by_n = {row["draft_n_max"]: row for row in result.summary_rows}
+
+    # Baseline: mean = (100 + 50)/2 = 75.0, pooled = (100 + 400)/(1 + 8) = 55.5556
+    assert by_n[0]["mean_tps"] == pytest.approx(75.0)
+    assert by_n[0]["avg_predicted_per_second"] == pytest.approx(75.0)
+    assert by_n[0]["pooled_tps"] == pytest.approx(500.0 / 9.0)
+    assert by_n[0]["total_predicted_ms"] == pytest.approx(9000.0)
+    assert by_n[0]["speedup_vs_baseline"] == pytest.approx(1.0)
+    assert by_n[0]["pooled_speedup_vs_baseline"] == pytest.approx(1.0)
+
+    # Speculative (1.5x): mean = 112.5, pooled = 750/9 = 83.3333
+    assert by_n[4]["mean_tps"] == pytest.approx(112.5)
+    assert by_n[4]["pooled_tps"] == pytest.approx(750.0 / 9.0)
+    assert by_n[4]["speedup_vs_baseline"] == pytest.approx(1.5)
+    assert by_n[4]["pooled_speedup_vs_baseline"] == pytest.approx(1.5)
+
+
+def test_runner_flags_unintended_kv_cache_reuse(tmp_path: Path) -> None:
+    coding_path, _ = _make_local_suites(tmp_path)
+    cfg = BenchmarkConfig(
+        run_id="test-kv-cache-reuse",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash"),
+        draft_tokens=[4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=2)],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+
+    result = run_benchmark(
+        cfg,
+        backend=FakeSpeculationBackend(cache_n=42),
+        console=Console(quiet=True),
+    )
+    assert all(row["ok"] is False for row in result.sample_rows)
+    assert all(row["cached_prompt_tokens"] == 42 for row in result.sample_rows)
+    assert all("Unintended KV cache reuse" in row["error"] for row in result.sample_rows)
+    assert result.summary_rows[0]["samples_ok"] == 0
+    assert result.summary_rows[0]["total_cached_prompt_tokens"] == 84
+    assert "Unintended KV cache reuse" in result.summary_rows[0]["verification_warnings"]
+
+
+def test_runner_enforces_baseline_isolation_on_drafted_tokens(tmp_path: Path) -> None:
+    coding_path, _ = _make_local_suites(tmp_path)
+    cfg = BenchmarkConfig(
+        run_id="test-baseline-leak",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash"),
+        draft_tokens=[0],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+
+    with pytest.raises(BaselineIsolationError, match="Baseline isolation violation"):
+        run_benchmark(
+            cfg,
+            backend=FakeSpeculationBackend(baseline_leak_draft_n=5),
+            console=Console(quiet=True),
+        )
+
+
+def test_runner_flags_silent_fallback_runtime_and_startup(tmp_path: Path) -> None:
+    coding_path, _ = _make_local_suites(tmp_path)
+
+    # 1) Runtime silent fallback: multi-token responses with draft_n == 0 at draft_n_max > 0.
+    cfg_rt = BenchmarkConfig(
+        run_id="test-silent-fallback-runtime",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash"),
+        draft_tokens=[4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=2)],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+    res_rt = run_benchmark(
+        cfg_rt,
+        backend=FakeSpeculationBackend(force_zero_draft_n=True),
+        console=Console(quiet=True),
+    )
+    assert all(r["silent_fallback"] is True for r in res_rt.sample_rows)
+    assert res_rt.summary_rows[0]["silent_fallback"] is True
+    assert res_rt.summary_rows[0]["active_spec_type"] == "none"
+    assert "Silent fallback" in res_rt.summary_rows[0]["verification_warnings"]
+
+    # 2) Startup silent fallback: draft-dflash,ngram-mod dropped to ngram-mod.
+    cfg_chain = BenchmarkConfig(
+        run_id="test-silent-fallback-chain",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash,ngram-mod"),
+        draft_tokens=[4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+    fallback_status = SpeculationStatus(
+        requested_spec_type="draft-dflash,ngram-mod",
+        requested_draft_n_max=4,
+        effective_draft_n_max=4,
+        active_spec_types=["ngram-mod"],
+        silent_fallback=True,
+        warnings=["Silent fallback: requested spec_type='draft-dflash,ngram-mod' dropped to ngram-mod."],
+    )
+    res_chain = run_benchmark(
+        cfg_chain,
+        backend=FakeSpeculationBackend(spec_status_override=fallback_status),
+        console=Console(quiet=True),
+    )
+    assert res_chain.summary_rows[0]["silent_fallback"] is True
+    assert res_chain.summary_rows[0]["active_spec_type"] == "ngram-mod"
+    assert "Silent fallback" in res_chain.summary_rows[0]["verification_warnings"]
+
+
+def test_build_datasets_backfills_missing_columns_for_legacy_rows(tmp_path: Path) -> None:
+    coding_path, _ = _make_local_suites(tmp_path)
+    cfg = BenchmarkConfig(
+        run_id="test-schema-compat",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-mtp"),
+        draft_tokens=[4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+    result = run_benchmark(cfg, backend=FakeSpeculationBackend(), console=Console(quiet=True))
+
+    legacy_summary = {
+        k: v
+        for k, v in result.summary_rows[0].items()
+        if k not in {"active_spec_type", "silent_fallback", "verification_warnings", "total_cached_prompt_tokens"}
+    }
+    legacy_summary["run_id"] = "legacy-run"
+    legacy_sample = {
+        k: v
+        for k, v in result.sample_rows[0].items()
+        if k not in {"silent_fallback", "cached_prompt_tokens"}
+    }
+    legacy_sample["run_id"] = "legacy-run"
+
+    summary_ds, samples_ds = build_datasets(
+        [legacy_summary, *result.summary_rows],
+        [legacy_sample, *result.sample_rows],
+    )
+    assert len(summary_ds) == 2
+    assert summary_ds[0]["silent_fallback"] is None
+    assert summary_ds[1]["silent_fallback"] is False
+    assert len(samples_ds) == 2
+    assert samples_ds[0]["cached_prompt_tokens"] is None
+    assert samples_ds[1]["cached_prompt_tokens"] == 0
+
+
+def test_matched_sample_speedup_excludes_failed_samples(tmp_path: Path) -> None:
+    coding_path, _ = _make_local_suites(tmp_path)
+
+    class PartialFailureBackend(FakeSpeculationBackend):
+        """Baseline succeeds on c1 (50 t/s, 100 tok) and c2 (20 t/s, 400 tok).
+        Speculative n=4 succeeds ONLY on c1 (60 t/s, 100 tok) and fails on c2.
+        """
+
+        def complete(
+            self,
+            messages: list[dict[str, Any]],
+            generation: GenerationConfig,
+        ) -> CompletionResponse:
+            self.completed_requests.append((self.current_draft_n, messages))
+            if messages == WARMUP_MESSAGES:
+                return CompletionResponse(
+                    content="OK",
+                    finish_reason="stop",
+                    latency_s=0.1,
+                    timings=CompletionTimings(prompt_n=5, predicted_n=2),
+                )
+            prompt = str(messages[-1]["content"])
+            if self.current_draft_n == 0:
+                if "quicksort" in prompt:
+                    tokens, tps = 100, 50.0
+                else:
+                    tokens, tps = 400, 20.0
+                pred_ms = (tokens / tps) * 1000.0
+                return CompletionResponse(
+                    content=f"answer:{prompt}",
+                    finish_reason="stop",
+                    latency_s=pred_ms / 1000.0,
+                    timings=CompletionTimings(
+                        prompt_n=20,
+                        predicted_n=tokens,
+                        draft_n=0,
+                        draft_n_accepted=0,
+                        prompt_ms=10.0,
+                        predicted_ms=pred_ms,
+                        prompt_per_second=2000.0,
+                        predicted_per_second=tps,
+                    ),
+                )
+
+            if "quicksort" in prompt:
+                tokens, tps = 100, 60.0
+                pred_ms = (tokens / tps) * 1000.0
+                return CompletionResponse(
+                    content=f"answer:{prompt}",
+                    finish_reason="stop",
+                    latency_s=pred_ms / 1000.0,
+                    timings=CompletionTimings(
+                        prompt_n=20,
+                        predicted_n=tokens,
+                        draft_n=80,
+                        draft_n_accepted=60,
+                        prompt_ms=10.0,
+                        predicted_ms=pred_ms,
+                        prompt_per_second=2000.0,
+                        predicted_per_second=tps,
+                    ),
+                )
+            raise RuntimeError("Request timed out on long sample")
+
+    cfg = BenchmarkConfig(
+        run_id="test-matched-speedup",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash"),
+        draft_tokens=[0, 4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=2)],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+
+    result = run_benchmark(cfg, backend=PartialFailureBackend(), console=Console(quiet=True))
+    by_n = {row["draft_n_max"]: row for row in result.summary_rows}
+
+    # Unmatched baseline mean is (50+20)/2=35 and pooled is 500/22=22.73,
+    # but matched speedup on {c1} MUST be 60/50 = 1.20x (both mean and pooled)!
+    assert by_n[0]["samples_ok"] == 2
+    assert by_n[4]["samples_ok"] == 1
+    assert by_n[4]["samples_failed"] == 1
+    assert by_n[4]["matched_samples_vs_baseline"] == 1
+    assert by_n[4]["speedup_vs_baseline"] == pytest.approx(1.2)
+    assert by_n[4]["pooled_speedup_vs_baseline"] == pytest.approx(1.2)
+    assert "Matched-sample speedup" in by_n[4]["verification_warnings"]
+
+
+def test_output_consistency_check_at_temperature_zero_and_nonzero(tmp_path: Path) -> None:
+    coding_path, _ = _make_local_suites(tmp_path)
+
+    class ConsistencyBackend(FakeSpeculationBackend):
+        def __init__(self, *, diverge_second: bool) -> None:
+            super().__init__()
+            self.diverge_second = diverge_second
+
+        def complete(
+            self,
+            messages: list[dict[str, Any]],
+            generation: GenerationConfig,
+        ) -> CompletionResponse:
+            self.completed_requests.append((self.current_draft_n, messages))
+            if messages == WARMUP_MESSAGES:
+                return CompletionResponse(
+                    content="OK",
+                    finish_reason="stop",
+                    latency_s=0.1,
+                    timings=CompletionTimings(prompt_n=5, predicted_n=2),
+                )
+            prompt = str(messages[-1]["content"])
+            is_first = "quicksort" in prompt
+            if is_first:
+                content = "def quicksort(a): return sorted(a)"
+                reasoning = "think: use quicksort"
+            elif self.diverge_second and self.current_draft_n > 0:
+                # Same empty visible content, diverged reasoning trace!
+                content = ""
+                reasoning = "think: binary search variant B (diverged)"
+            else:
+                content = ""
+                reasoning = "think: binary search variant A"
+
+            return CompletionResponse(
+                content=content,
+                reasoning_content=reasoning,
+                finish_reason="stop",
+                latency_s=0.5,
+                timings=CompletionTimings(
+                    prompt_n=20,
+                    predicted_n=50,
+                    draft_n=0 if self.current_draft_n == 0 else 40,
+                    draft_n_accepted=0 if self.current_draft_n == 0 else 30,
+                    prompt_ms=10.0,
+                    predicted_ms=500.0,
+                    prompt_per_second=2000.0,
+                    predicted_per_second=100.0,
+                ),
+            )
+
+    # 1) Exact match at temp=0 -> 100% consistency, zero mismatches.
+    cfg_match = BenchmarkConfig(
+        run_id="test-consistency-match",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash"),
+        draft_tokens=[0, 4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=2)],
+        generation=GenerationConfig(temperature=0.0),
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+    res_match = run_benchmark(cfg_match, backend=ConsistencyBackend(diverge_second=False), console=Console(quiet=True))
+    row_match = {r["draft_n_max"]: r for r in res_match.summary_rows}[4]
+    assert row_match["output_exact_match_rate"] == 1.0
+    assert row_match["output_mismatch_count"] == 0
+    assert row_match["mean_output_common_prefix_ratio"] == 1.0
+    assert "Output consistency mismatch" not in row_match["verification_warnings"]
+
+    # 2) Diverged reasoning trace on sample 2 at temp=0 -> flagged cleanly.
+    cfg_diff = cfg_match.model_copy(update={"run_id": "test-consistency-diff"})
+    res_diff = run_benchmark(cfg_diff, backend=ConsistencyBackend(diverge_second=True), console=Console(quiet=True))
+    row_diff = {r["draft_n_max"]: r for r in res_diff.summary_rows}[4]
+    assert row_diff["output_exact_match_rate"] == 0.5
+    assert row_diff["output_mismatch_count"] == 1
+    assert 0.5 < row_diff["mean_output_common_prefix_ratio"] < 1.0
+    assert "Output consistency mismatch at temperature=0" in row_diff["verification_warnings"]
+    spec_samples = [s for s in res_diff.sample_rows if s["draft_n_max"] == 4]
+    assert [s["matches_baseline_output"] for s in spec_samples] == [True, False]
+
+    # 3) Non-zero temperature -> consistency check skipped (no false warning).
+    cfg_temp = cfg_match.model_copy(
+        update={"run_id": "test-consistency-temp", "generation": GenerationConfig(temperature=0.7)}
+    )
+    res_temp = run_benchmark(cfg_temp, backend=ConsistencyBackend(diverge_second=True), console=Console(quiet=True))
+    row_temp = {r["draft_n_max"]: r for r in res_temp.summary_rows}[4]
+    assert row_temp["output_exact_match_rate"] is None
+    assert row_temp["output_mismatch_count"] is None
+    assert "Output consistency mismatch" not in row_temp["verification_warnings"]
+
+
 
 
 

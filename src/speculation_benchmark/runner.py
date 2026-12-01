@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import statistics
 from dataclasses import dataclass, field
@@ -91,6 +92,57 @@ def _backfill_speculator_metadata(
         row["speculator_is_quantized"] = spec_is_quantized
 
 
+def _compute_tps_metrics(
+    ok_rows: list[dict[str, Any]],
+) -> tuple[float | None, float | None, float | None]:
+    """Compute `(mean_tps, pooled_tps, total_predicted_ms)` across successful sample rows."""
+    pred_speeds = [
+        float(row["predicted_per_second"])
+        for row in ok_rows
+        if row.get("predicted_per_second") is not None
+    ]
+    mean_tps = statistics.mean(pred_speeds) if pred_speeds else None
+
+    pooled_pred_tokens = 0
+    pooled_pred_ms = 0.0
+    for row in ok_rows:
+        tokens = int(row.get("predicted_tokens") or 0)
+        pred_ms = row.get("predicted_ms")
+        if isinstance(pred_ms, (int, float)) and pred_ms > 0:
+            pooled_pred_tokens += tokens
+            pooled_pred_ms += float(pred_ms)
+        else:
+            tps_val = row.get("predicted_per_second")
+            if tokens > 0 and isinstance(tps_val, (int, float)) and tps_val > 0:
+                pooled_pred_tokens += tokens
+                pooled_pred_ms += (tokens / float(tps_val)) * 1000.0
+    pooled_tps = (pooled_pred_tokens / (pooled_pred_ms / 1000.0)) if pooled_pred_ms > 0 else None
+    total_predicted_ms = pooled_pred_ms if pooled_pred_ms > 0 else None
+    return mean_tps, pooled_tps, total_predicted_ms
+
+
+def _common_prefix_ratio(text_a: str, text_b: str) -> float:
+    """Return length of shared leading prefix divided by max output length (1.0 = exact match)."""
+    if text_a == text_b:
+        return 1.0
+    max_len = max(len(text_a), len(text_b))
+    if max_len == 0:
+        return 1.0
+    limit = min(len(text_a), len(text_b))
+    prefix_len = 0
+    while prefix_len < limit and text_a[prefix_len] == text_b[prefix_len]:
+        prefix_len += 1
+    return prefix_len / max_len
+
+
+def _replace_warning_prefix(existing: str, prefix: str, new_msg: str | None) -> str:
+    """Idempotently replace any semicolon-delimited warning starting with `prefix`."""
+    parts = [p.strip() for p in existing.split(";") if p.strip() and not p.strip().startswith(prefix)]
+    if new_msg:
+        parts.append(new_msg)
+    return "; ".join(dict.fromkeys(parts))
+
+
 def aggregate_summary_row(
     *,
     sample_rows: list[dict[str, Any]],
@@ -124,28 +176,7 @@ def aggregate_summary_row(
         for row in ok_rows
         if row["prompt_per_second"] is not None
     ]
-    pred_speeds = [
-        float(row["predicted_per_second"])
-        for row in ok_rows
-        if row["predicted_per_second"] is not None
-    ]
-    mean_tps = statistics.mean(pred_speeds) if pred_speeds else None
-
-    pooled_pred_tokens = 0
-    pooled_pred_ms = 0.0
-    for row in ok_rows:
-        tokens = int(row["predicted_tokens"])
-        pred_ms = row.get("predicted_ms")
-        if isinstance(pred_ms, (int, float)) and pred_ms > 0:
-            pooled_pred_tokens += tokens
-            pooled_pred_ms += float(pred_ms)
-        else:
-            tps_val = row.get("predicted_per_second")
-            if tokens > 0 and isinstance(tps_val, (int, float)) and tps_val > 0:
-                pooled_pred_tokens += tokens
-                pooled_pred_ms += (tokens / float(tps_val)) * 1000.0
-    pooled_tps = (pooled_pred_tokens / (pooled_pred_ms / 1000.0)) if pooled_pred_ms > 0 else None
-    total_predicted_ms = pooled_pred_ms if pooled_pred_ms > 0 else None
+    mean_tps, pooled_tps, total_predicted_ms = _compute_tps_metrics(ok_rows)
 
     latencies = [float(row["latency_s"]) for row in ok_rows]
 
@@ -221,6 +252,10 @@ def aggregate_summary_row(
         "samples_total": len(sample_rows),
         "samples_ok": len(ok_rows),
         "samples_failed": len(sample_rows) - len(ok_rows),
+        "matched_samples_vs_baseline": None,
+        "output_exact_match_rate": None,
+        "output_mismatch_count": None,
+        "mean_output_common_prefix_ratio": None,
         "total_prompt_tokens": total_prompt,
         "total_cached_prompt_tokens": total_cached_prompt,
         "total_predicted_tokens": total_predicted,
@@ -243,38 +278,146 @@ def aggregate_summary_row(
     }
 
 
-def attach_baseline_metrics(summary_rows: list[dict[str, Any]]) -> None:
-    """Populate `speedup_vs_baseline`, `pooled_speedup_vs_baseline`, and `speculator_extra_gpu_memory_mib` vs draft_n_max == 0."""
+def attach_baseline_metrics(
+    summary_rows: list[dict[str, Any]],
+    sample_rows: list[dict[str, Any]] | None = None,
+    *,
+    outputs_by_key: dict[tuple[str, int, str], str] | None = None,
+) -> None:
+    """Populate matched-sample speedups, temperature=0 output consistency, and memory overhead vs draft_n_max == 0."""
     baseline_tps_by_cap: dict[str, float] = {}
     baseline_pooled_tps_by_cap: dict[str, float] = {}
+    baseline_caps: set[str] = set()
     baseline_gpu_mib: float | None = None
     for row in summary_rows:
         if row["draft_n_max"] == 0:
+            cap = str(row["capability"])
+            baseline_caps.add(cap)
             mean_val = row.get("mean_tps")
             if mean_val is None:
                 mean_val = row.get("avg_predicted_per_second")
             if mean_val:
-                baseline_tps_by_cap[str(row["capability"])] = float(mean_val)
+                baseline_tps_by_cap[cap] = float(mean_val)
             pooled_val = row.get("pooled_tps")
             if pooled_val:
-                baseline_pooled_tps_by_cap[str(row["capability"])] = float(pooled_val)
+                baseline_pooled_tps_by_cap[cap] = float(pooled_val)
             if row.get("gpu_memory_peak_mib") is not None:
                 mem = float(row["gpu_memory_peak_mib"])
                 baseline_gpu_mib = mem if baseline_gpu_mib is None else max(baseline_gpu_mib, mem)
 
+    ok_by_slice: dict[tuple[str, int], dict[str, dict[str, Any]]] = {}
+    if sample_rows is not None:
+        for srow in sample_rows:
+            if srow.get("ok"):
+                key = (str(srow["capability"]), int(srow["draft_n_max"]))
+                ok_by_slice.setdefault(key, {})[str(srow["sample_id"])] = srow
+
     for row in summary_rows:
         cap = str(row["capability"])
-        base_tps = baseline_tps_by_cap.get(cap)
-        tps = row.get("mean_tps")
-        if tps is None:
-            tps = row.get("avg_predicted_per_second")
-        if base_tps and base_tps > 0 and isinstance(tps, (int, float)):
-            row["speedup_vs_baseline"] = float(tps) / base_tps
+        draft_n = int(row["draft_n_max"])
 
-        base_pooled = baseline_pooled_tps_by_cap.get(cap)
-        pooled_tps = row.get("pooled_tps")
-        if base_pooled and base_pooled > 0 and isinstance(pooled_tps, (int, float)):
-            row["pooled_speedup_vs_baseline"] = float(pooled_tps) / base_pooled
+        if sample_rows is not None and cap in baseline_caps:
+            base_map = ok_by_slice.get((cap, 0), {})
+            spec_map = ok_by_slice.get((cap, draft_n), {})
+            matched_ids = sorted(set(base_map) & set(spec_map))
+            row["matched_samples_vs_baseline"] = len(matched_ids)
+
+            if matched_ids:
+                base_matched = [base_map[sid] for sid in matched_ids]
+                spec_matched = [spec_map[sid] for sid in matched_ids]
+                base_mean, base_pooled, _ = _compute_tps_metrics(base_matched)
+                spec_mean, spec_pooled, _ = _compute_tps_metrics(spec_matched)
+                row["speedup_vs_baseline"] = (
+                    float(spec_mean) / float(base_mean)
+                    if base_mean and base_mean > 0 and spec_mean is not None
+                    else None
+                )
+                row["pooled_speedup_vs_baseline"] = (
+                    float(spec_pooled) / float(base_pooled)
+                    if base_pooled and base_pooled > 0 and spec_pooled is not None
+                    else None
+                )
+            else:
+                row["speedup_vs_baseline"] = None
+                row["pooled_speedup_vs_baseline"] = None
+
+            match_warn: str | None = None
+            if draft_n > 0 and (len(matched_ids) < len(base_map) or len(matched_ids) < len(spec_map)):
+                match_warn = (
+                    f"Matched-sample speedup: used {len(matched_ids)} overlapping OK sample(s) "
+                    f"(baseline ok={len(base_map)}, draft_n={draft_n} ok={len(spec_map)})."
+                )
+            row["verification_warnings"] = _replace_warning_prefix(
+                str(row.get("verification_warnings") or ""),
+                "Matched-sample speedup:",
+                match_warn,
+            )
+
+            # Output consistency check against baseline when temperature == 0.0.
+            consistency_warn: str | None = None
+            temp = row.get("temperature")
+            if draft_n > 0 and temp is not None and float(temp) == 0.0 and matched_ids:
+                exact_matches = 0
+                mismatched_ids: list[str] = []
+                prefix_ratios: list[float] = []
+                for sid in matched_ids:
+                    base_s = base_map[sid]
+                    spec_s = spec_map[sid]
+                    base_text = outputs_by_key.get((cap, 0, sid)) if outputs_by_key is not None else None
+                    spec_text = outputs_by_key.get((cap, draft_n, sid)) if outputs_by_key is not None else None
+                    if base_text is not None and spec_text is not None:
+                        is_match = base_text == spec_text
+                        ratio = _common_prefix_ratio(base_text, spec_text)
+                    else:
+                        base_hash = str(base_s.get("output_sha256") or "")
+                        spec_hash = str(spec_s.get("output_sha256") or "")
+                        is_match = bool(base_hash and spec_hash and base_hash == spec_hash)
+                        ratio = 1.0 if is_match else 0.0
+                    spec_s["matches_baseline_output"] = is_match
+                    spec_s["output_common_prefix_ratio"] = ratio
+                    prefix_ratios.append(ratio)
+                    if is_match:
+                        exact_matches += 1
+                    else:
+                        mismatched_ids.append(sid)
+
+                mismatches = len(mismatched_ids)
+                mean_prefix = statistics.mean(prefix_ratios) if prefix_ratios else None
+                row["output_exact_match_rate"] = exact_matches / len(matched_ids)
+                row["output_mismatch_count"] = mismatches
+                row["mean_output_common_prefix_ratio"] = mean_prefix
+                if mismatches > 0:
+                    preview_ids = ", ".join(mismatched_ids[:5])
+                    if len(mismatched_ids) > 5:
+                        preview_ids += f", ... (+{len(mismatched_ids) - 5})"
+                    prefix_str = f"{mean_prefix:.1%}" if mean_prefix is not None else "n/a"
+                    consistency_warn = (
+                        f"Output consistency mismatch at temperature=0: {mismatches}/{len(matched_ids)} "
+                        f"matched sample(s) differed from baseline "
+                        f"(mean prefix match={prefix_str}; sample_ids={preview_ids})."
+                    )
+            else:
+                row["output_exact_match_rate"] = None
+                row["output_mismatch_count"] = None
+                row["mean_output_common_prefix_ratio"] = None
+
+            row["verification_warnings"] = _replace_warning_prefix(
+                str(row.get("verification_warnings") or ""),
+                "Output consistency mismatch",
+                consistency_warn,
+            )
+        else:
+            base_tps = baseline_tps_by_cap.get(cap)
+            tps = row.get("mean_tps")
+            if tps is None:
+                tps = row.get("avg_predicted_per_second")
+            if base_tps and base_tps > 0 and isinstance(tps, (int, float)):
+                row["speedup_vs_baseline"] = float(tps) / base_tps
+
+            base_pooled = baseline_pooled_tps_by_cap.get(cap)
+            pooled_tps = row.get("pooled_tps")
+            if base_pooled and base_pooled > 0 and isinstance(pooled_tps, (int, float)):
+                row["pooled_speedup_vs_baseline"] = float(pooled_tps) / base_pooled
 
         mem = row.get("gpu_memory_peak_mib")
         if baseline_gpu_mib is not None and isinstance(mem, (int, float)):
@@ -360,6 +503,9 @@ def render_summary_table(summary_rows: list[dict[str, Any]], console: Console) -
             flags.append("[bold red]FALLBACK[/bold red]")
         if int(row.get("total_cached_prompt_tokens") or 0) > 0:
             flags.append("[bold red]CACHE_REUSE[/bold red]")
+        if int(row.get("output_mismatch_count") or 0) > 0:
+            matched = row.get("matched_samples_vs_baseline") or row.get("samples_ok") or 0
+            flags.append(f"[yellow]OUTPUT_DIFF({row['output_mismatch_count']}/{matched})[/yellow]")
         if eff_n is not None and eff_n != row["draft_n_max"]:
             flags.append("[yellow]CLAMPED[/yellow]")
         status_label = ", ".join(flags) if flags else "[green]OK[/green]"
@@ -434,6 +580,7 @@ def run_benchmark(
 
     all_sample_rows: list[dict[str, Any]] = []
     all_summary_rows: list[dict[str, Any]] = []
+    outputs_by_key: dict[tuple[str, int, str], str] = {}
 
     try:
         for draft_n_max in config.draft_tokens:
@@ -531,6 +678,10 @@ def run_benchmark(
                                     or (sample_ok and int(timings.predicted_n) > 1 and int(timings.draft_n) == 0)
                                 )
                             )
+                            full_output = resp.full_output
+                            output_sha256 = hashlib.sha256(full_output.encode("utf-8")).hexdigest()
+                            if sample_ok:
+                                outputs_by_key[(capability, int(draft_n_max), sample.sample_id)] = full_output
                             row = {
                                 "run_id": config.run_id,
                                 "timestamp_utc": timestamp_utc,
@@ -557,6 +708,10 @@ def run_benchmark(
                                 "ok": sample_ok,
                                 "error": cache_reuse_error,
                                 "finish_reason": resp.finish_reason or "",
+                                "output_sha256": output_sha256,
+                                "output_chars": len(full_output),
+                                "matches_baseline_output": None,
+                                "output_common_prefix_ratio": None,
                                 "prompt_tokens": int(timings.prompt_n),
                                 "cached_prompt_tokens": int(timings.cache_n),
                                 "predicted_tokens": int(timings.predicted_n),
@@ -600,6 +755,10 @@ def run_benchmark(
                                 "ok": False,
                                 "error": str(exc),
                                 "finish_reason": "",
+                                "output_sha256": "",
+                                "output_chars": 0,
+                                "matches_baseline_output": None,
+                                "output_common_prefix_ratio": None,
                                 "prompt_tokens": 0,
                                 "cached_prompt_tokens": 0,
                                 "predicted_tokens": 0,
@@ -643,7 +802,17 @@ def run_benchmark(
             for srow in step_summary_rows:
                 srow["gpu_memory_peak_mib"] = step_peak_gpu
 
-            attach_baseline_metrics(all_summary_rows)
+            attach_baseline_metrics(
+                all_summary_rows,
+                all_sample_rows,
+                outputs_by_key=outputs_by_key,
+            )
+            for srow in step_summary_rows:
+                if int(srow.get("output_mismatch_count") or 0) > 0:
+                    console.print(
+                        f"  [yellow]Output consistency warning:[/yellow] capability={srow['capability']} "
+                        f"at draft_n_max={draft_n_max}: {srow['verification_warnings']}"
+                    )
             _write_checkpoint(run_dir, all_summary_rows, all_sample_rows, config)
             if on_step_complete is not None:
                 on_step_complete(draft_n_max, step_summary_rows)

@@ -743,14 +743,18 @@ def parse_llama_completion(data: dict[str, Any], latency_s: float) -> Completion
     raw_timings = data.get("timings") or {}
 
     content = ""
+    reasoning_content = ""
     finish_reason: str | None = None
     choices = data.get("choices")
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         choice = choices[0]
         finish_reason = choice.get("finish_reason")
         message = choice.get("message")
-        if isinstance(message, dict) and isinstance(message.get("content"), str):
-            content = message["content"]
+        if isinstance(message, dict):
+            if isinstance(message.get("content"), str):
+                content = message["content"]
+            if isinstance(message.get("reasoning_content"), str):
+                reasoning_content = message["reasoning_content"]
         elif isinstance(choice.get("text"), str):
             content = choice["text"]
 
@@ -786,6 +790,7 @@ def parse_llama_completion(data: dict[str, Any], latency_s: float) -> Completion
 
     return CompletionResponse(
         content=content,
+        reasoning_content=reasoning_content,
         finish_reason=finish_reason,
         latency_s=latency_s,
         timings=timings,
@@ -1034,13 +1039,10 @@ class LlamaCppServerBackend:
 
         payload: dict[str, Any] = {
             "messages": messages,
-            "max_tokens": generation.max_tokens,
-            "temperature": generation.temperature,
+            **generation.resolved_sampling_params(),
             "stream": False,
             "cache_prompt": self.server.cache_prompt,
         }
-        if generation.seed is not None:
-            payload["seed"] = generation.seed
         if generation.extra_body:
             payload.update(generation.extra_body)
             payload["stream"] = False

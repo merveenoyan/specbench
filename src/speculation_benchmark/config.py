@@ -336,7 +336,49 @@ class GenerationConfig(BaseModel):
     max_tokens: int = Field(default=512, ge=1)
     temperature: float = Field(default=0.0, ge=0.0)
     seed: int | None = 42
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    top_k: int | None = Field(default=None, ge=0)
+    min_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    repeat_penalty: float | None = Field(default=None, ge=0.0)
+    presence_penalty: float | None = Field(default=None)
+    frequency_penalty: float | None = Field(default=None)
     extra_body: dict[str, Any] = Field(default_factory=dict)
+
+    def resolved_sampling_params(self) -> dict[str, Any]:
+        """Return explicit sampling parameters applied identically to baseline and speculative runs.
+
+        At `temperature == 0.0` (greedy), explicitly neutralizes llama-server's default sampling
+        filters (`top_k=40`, `top_p=0.95`, `min_p=0.05`, penalties) so greedy verification matches
+        baseline decoding cleanly.
+        """
+        params: dict[str, Any] = {
+            "max_tokens": self.max_tokens,
+            "temperature": self.temperature,
+        }
+        if self.seed is not None:
+            params["seed"] = self.seed
+
+        if self.temperature == 0.0:
+            params["top_p"] = 1.0 if self.top_p is None else self.top_p
+            params["top_k"] = 0 if self.top_k is None else self.top_k
+            params["min_p"] = 0.0 if self.min_p is None else self.min_p
+            params["repeat_penalty"] = 1.0 if self.repeat_penalty is None else self.repeat_penalty
+            params["presence_penalty"] = 0.0 if self.presence_penalty is None else self.presence_penalty
+            params["frequency_penalty"] = 0.0 if self.frequency_penalty is None else self.frequency_penalty
+        else:
+            if self.top_p is not None:
+                params["top_p"] = self.top_p
+            if self.top_k is not None:
+                params["top_k"] = self.top_k
+            if self.min_p is not None:
+                params["min_p"] = self.min_p
+            if self.repeat_penalty is not None:
+                params["repeat_penalty"] = self.repeat_penalty
+            if self.presence_penalty is not None:
+                params["presence_penalty"] = self.presence_penalty
+            if self.frequency_penalty is not None:
+                params["frequency_penalty"] = self.frequency_penalty
+        return params
 
 
 class OutputConfig(BaseModel):

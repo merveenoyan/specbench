@@ -5,6 +5,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
+import pytest
+
 from speculation_benchmark.backends.llamacpp import (
     LlamaCppServerBackend,
     build_llama_serve_command,
@@ -13,6 +15,7 @@ from speculation_benchmark.backends.llamacpp import (
     parse_llama_completion,
     parse_loaded_draft_file,
     parse_nvidia_smi_compute_apps,
+    parse_speculation_logs,
     pick_free_port,
 )
 from speculation_benchmark.config import (
@@ -200,7 +203,12 @@ def test_backend_complete_against_mock_http_server() -> None:
         backend._client = httpx.Client(timeout=10.0)
         resp = backend.complete(
             [{"role": "user", "content": "hello"}],
-            GenerationConfig(max_tokens=64, temperature=0.0, seed=7),
+            GenerationConfig(
+                max_tokens=64,
+                temperature=0.0,
+                seed=7,
+                extra_body={"cache_prompt": True, "stream": True},
+            ),
         )
         backend.stop()
 
@@ -208,7 +216,14 @@ def test_backend_complete_against_mock_http_server() -> None:
         assert captured_payloads[0]["max_tokens"] == 64
         assert captured_payloads[0]["temperature"] == 0.0
         assert captured_payloads[0]["seed"] == 7
+        assert captured_payloads[0]["top_p"] == 1.0
+        assert captured_payloads[0]["top_k"] == 0
+        assert captured_payloads[0]["min_p"] == 0.0
+        assert captured_payloads[0]["repeat_penalty"] == 1.0
+        assert captured_payloads[0]["presence_penalty"] == 0.0
+        assert captured_payloads[0]["frequency_penalty"] == 0.0
         assert captured_payloads[0]["stream"] is False
+        assert captured_payloads[0]["cache_prompt"] is False
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -324,6 +339,234 @@ def test_select_hf_sidecar_file_and_discover(monkeypatch: Any) -> None:
         spec_type="draft-dflash",
     )
     assert discover_hf_sidecar_file(model) == "dflash-Muse-Glimmer-30B-Q4_K_M.gguf"
+
+
+def test_prompt_caching_disabled_and_cache_n_parsed() -> None:
+    model = ModelSpec(model_repo="org/target:Q4_K_M")
+    server = ServerConfig()
+    cmd = build_llama_serve_command(model, server, draft_n_max=0, port=8096)
+    assert "--no-cache-prompt" in cmd
+
+    with pytest.raises(ValueError, match="--cache-prompt"):
+        build_llama_serve_command(
+            model,
+            ServerConfig(extra_args=["--cache-prompt"]),
+            draft_n_max=0,
+            port=8096,
+        )
+
+    with pytest.raises(ValueError, match="--cache-reuse"):
+        build_llama_serve_command(
+            model,
+            ServerConfig(extra_args=["--cache-reuse", "256"]),
+            draft_n_max=4,
+            port=8096,
+        )
+
+    # Zero cache-reuse is explicitly permitted.
+    cmd_zero_reuse = build_llama_serve_command(
+        model,
+        ServerConfig(extra_args=["--cache-reuse", "0"]),
+        draft_n_max=4,
+        port=8096,
+    )
+    assert "--no-cache-prompt" in cmd_zero_reuse
+
+    resp_from_timings = parse_llama_completion(
+        {
+            "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}],
+            "timings": {"prompt_n": 10, "predicted_n": 5, "cache_n": 128},
+        },
+        latency_s=0.5,
+    )
+    assert resp_from_timings.timings.cache_n == 128
+
+    resp_from_usage = parse_llama_completion(
+        {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {
+                        "content": "",
+                        "reasoning_content": "Step 1: analyze the prompt carefully.",
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 64}},
+            "timings": {"prompt_n": 36, "predicted_n": 5},
+        },
+        latency_s=0.5,
+    )
+    assert resp_from_usage.timings.cache_n == 64
+    assert resp_from_usage.reasoning_content == "Step 1: analyze the prompt carefully."
+    assert resp_from_usage.full_output == "Step 1: analyze the prompt carefully."
+
+
+def test_baseline_isolation_strips_extra_spec_args_and_detects_log_violations() -> None:
+    model = ModelSpec(
+        model_repo="org/target:Q4_K_M",
+        speculator_repo="org/draft:Q8_0",
+        spec_type="draft-dflash",
+    )
+    server = ServerConfig(
+        extra_args=[
+            "--jinja",
+            "--spec-type",
+            "draft-simple",
+            "-hfd",
+            "org/leak-draft:Q8_0",
+            "-md=leak.gguf",
+            "--spec-draft-p-min",
+            "0.1",
+            "--spec-default",
+        ]
+    )
+
+    cmd = build_llama_serve_command(model, server, draft_n_max=0, port=8097)
+    assert cmd[cmd.index("--spec-type") + 1] == "none"
+    assert cmd.count("--spec-type") == 1
+    assert "-hfd" not in cmd
+    assert "-md=leak.gguf" not in cmd
+    assert "--spec-draft-p-min" not in cmd
+    assert "--spec-default" not in cmd
+    assert "--jinja" in cmd
+
+    clean_status = parse_speculation_logs(
+        [
+            "srv load_model: loading model 'org/target:Q4_K_M'",
+            "srv load_model: loaded multimodal model, '/cache/mmproj-model.gguf'",
+        ],
+        requested_spec_type="none",
+        requested_draft_n_max=0,
+    )
+    assert clean_status.warnings == []
+    assert clean_status.loaded_draft_file is None
+
+    violated_status = parse_speculation_logs(
+        [
+            "srv load_model: loading draft model '/cache/dflash-model-Q4_K_M.gguf'",
+            "spec init: adding speculative implementation 'draft-dflash'",
+        ],
+        requested_spec_type="none",
+        requested_draft_n_max=0,
+    )
+    assert len(violated_status.warnings) == 2
+    assert violated_status.loaded_draft_file == "dflash-model-Q4_K_M.gguf"
+
+    # Sidecar cached file during n=0 is also caught even with flattened org_repo_ prefix.
+    sidecar_leak = parse_speculation_logs(
+        [
+            "cmn: using cached file: /cache/org_repo_dflash-Model-Q4_K_M.gguf",
+        ],
+        requested_spec_type="none",
+        requested_draft_n_max=0,
+    )
+    assert sidecar_leak.loaded_draft_file == "dflash-Model-Q4_K_M.gguf"
+    assert any("Baseline isolation violation" in w for w in sidecar_leak.warnings)
+
+
+def test_speculation_activation_chain_clamping_and_silent_fallback() -> None:
+    # Fallback chain with both draft-* and ngram-* passes both length flags.
+    model = ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash,ngram-mod")
+    cmd = build_llama_serve_command(model, ServerConfig(), draft_n_max=10, port=8098)
+    assert cmd[cmd.index("--spec-draft-n-max") + 1] == "10"
+    assert cmd[cmd.index("--spec-ngram-mod-n-max") + 1] == "10"
+
+    # Non-draft clamping (e.g. recurrent rollback n_rs_seq) must NOT corrupt effective_draft_n_max.
+    eff, bs = parse_effective_draft_n_max(
+        [
+            "llama_context: n_rs_seq=4 requested but model does not support recurrent partial rollback; clamping to 0",
+            "spec init: adding speculative implementation 'draft-dflash'",
+            "spec init: - block_size=16, mask_token_id=151665, n_extract=4",
+        ],
+        requested_draft_n_max=12,
+    )
+    assert (eff, bs) == (12, 16)
+
+    # Fixed ngram-cache n_draft=8 is detected whether requested is lower or higher.
+    assert parse_effective_draft_n_max(
+        ["spec init: - n_draft=8, cache_static=, cache_dynamic="],
+        requested_draft_n_max=4,
+    ) == (8, None)
+
+    # Clean activation -> verified, no silent fallback.
+    ok_status = parse_speculation_logs(
+        [
+            "spec init: adding speculative implementation 'draft-dflash'",
+            "spec init: - block_size=16, mask_token_id=151665, n_extract=4",
+            "spec init: - n_max=8, n_min=0, p_min=0.00",
+        ],
+        requested_spec_type="draft-dflash",
+        requested_draft_n_max=8,
+    )
+    assert ok_status.silent_fallback is False
+    assert ok_status.effective_spec_type == "draft-dflash"
+    assert ok_status.effective_draft_n_max == 8
+    assert ok_status.warnings == []
+
+    # Silent fallback when requested draft-dflash,ngram-mod drops to ngram-mod.
+    fallback_chain = parse_speculation_logs(
+        [
+            "srv load_model: failed to load draft model, '/cache/missing.gguf'",
+            "spec init: adding speculative implementation 'ngram-mod'",
+        ],
+        requested_spec_type="draft-dflash,ngram-mod",
+        requested_draft_n_max=8,
+    )
+    assert fallback_chain.silent_fallback is True
+    assert fallback_chain.effective_spec_type == "ngram-mod"
+    assert any("Silent fallback" in w for w in fallback_chain.warnings)
+
+    # Silent fallback when startup logs exist but zero speculative implementations activate.
+    no_impl = parse_speculation_logs(
+        [
+            "srv load_model: loading model 'org/target:Q4_K_M'",
+            "main: HTTP server is listening",
+        ],
+        requested_spec_type="draft-mtp",
+        requested_draft_n_max=4,
+    )
+    assert no_impl.silent_fallback is True
+    assert no_impl.effective_spec_type == "none"
+
+    # Silent fallback when llama.cpp auto-detects a different spec type than requested.
+    mismatch = parse_speculation_logs(
+        [
+            "spec init: auto-detected speculative type 'draft-simple' from the draft model metadata",
+            "spec init: adding speculative implementation 'draft-simple'",
+        ],
+        requested_spec_type="draft-eagle3",
+        requested_draft_n_max=4,
+    )
+    assert mismatch.silent_fallback is True
+    assert mismatch.effective_spec_type == "draft-simple"
+
+
+def test_generation_config_resolved_sampling_params() -> None:
+    # Greedy mode explicitly neutralizes llama-server's default top_k/top_p/min_p/penalties.
+    greedy = GenerationConfig(max_tokens=512, temperature=0.0, seed=42)
+    assert greedy.resolved_sampling_params() == {
+        "max_tokens": 512,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "top_k": 0,
+        "min_p": 0.0,
+        "repeat_penalty": 1.0,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "seed": 42,
+    }
+
+    # Explicit overrides at temperature > 0 are forwarded verbatim without forcing greedy defaults.
+    stochastic = GenerationConfig(max_tokens=256, temperature=0.7, top_p=0.9, top_k=40, seed=None)
+    assert stochastic.resolved_sampling_params() == {
+        "max_tokens": 256,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 40,
+    }
+
+
 
 
 

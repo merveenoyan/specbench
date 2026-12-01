@@ -29,6 +29,9 @@ def _sample_summary_rows() -> list[dict]:
                     mem = base_mem + extra_mem + 12.0 * n
                     extra = mem - base_mem
                     spec_type = "draft-dflash"
+                mean_tps = tps
+                pooled_tps = tps * (0.93 if cap == "knowledge_work" else 0.96)
+                pooled_spd = 1.0 if n == 0 else spd * 0.98
                 rows.append(
                     {
                         "run_id": f"run-{quant}-{cap}",
@@ -51,8 +54,11 @@ def _sample_summary_rows() -> list[dict]:
                         "samples_ok": 20 if cap == "coding" else 4,
                         "samples_failed": 0,
                         "acceptance_rate": acc,
-                        "avg_predicted_per_second": tps,
+                        "avg_predicted_per_second": mean_tps,
+                        "mean_tps": mean_tps,
+                        "pooled_tps": pooled_tps,
                         "speedup_vs_baseline": spd,
+                        "pooled_speedup_vs_baseline": pooled_spd,
                         "gpu_memory_peak_mib": mem,
                         "speculator_extra_gpu_memory_mib": extra,
                     }
@@ -70,7 +76,13 @@ def test_generate_visualizations_light_and_dark(tmp_path: Path) -> None:
     for theme in ("light", "dark"):
         out_dir = tmp_path / f"charts_{theme}"
         saved = generate_visualizations(rows, out_dir, theme_name=theme, fmt="png")
-        assert set(saved.keys()) == {"dashboard", "acceptance_rate", "throughput_speedup", "memory_overhead"}
+        assert set(saved.keys()) == {
+            "dashboard",
+            "acceptance_rate",
+            "throughput_speedup",
+            "mean_vs_pooled_tps",
+            "memory_overhead",
+        }
         for path in saved.values():
             assert path.exists()
             assert path.stat().st_size > 10_000
@@ -116,4 +128,21 @@ def test_cli_plot_command(tmp_path: Path) -> None:
     assert (out_dir / "dashboard.png").exists()
     assert (out_dir / "acceptance_rate.png").exists()
     assert (out_dir / "throughput_speedup.png").exists()
+    assert (out_dir / "mean_vs_pooled_tps.png").exists()
     assert (out_dir / "memory_overhead.png").exists()
+
+
+def test_generate_visualizations_legacy_rows_without_pooled_tps(tmp_path: Path) -> None:
+    legacy_rows = [
+        {
+            k: v
+            for k, v in r.items()
+            if k not in {"mean_tps", "pooled_tps", "pooled_speedup_vs_baseline"}
+        }
+        for r in _sample_summary_rows()[:8]
+    ]
+    saved = generate_visualizations(legacy_rows, tmp_path / "legacy_charts", theme_name="dark", fmt="png")
+    for path in saved.values():
+        assert path.exists()
+        assert path.stat().st_size > 10_000
+

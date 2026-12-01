@@ -63,7 +63,15 @@ class CompletionResponse:
     finish_reason: str | None
     latency_s: float
     timings: CompletionTimings
+    reasoning_content: str = ""
     raw_usage: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def full_output(self) -> str:
+        """Full generated text including any reasoning trace, for exact consistency comparison."""
+        if self.reasoning_content and self.content:
+            return f"{self.reasoning_content}\n{self.content}"
+        return self.content or self.reasoning_content
 
 
 class SpeculationBackend(Protocol):
