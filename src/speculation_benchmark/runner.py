@@ -17,7 +17,16 @@ from speculation_benchmark.backends.llamacpp import (
     detect_hardware_tag,
     discover_hf_sidecar_file,
 )
-from speculation_benchmark.config import BenchmarkConfig, GenerationConfig, is_quantized_label
+from speculation_benchmark.config import (
+    BenchmarkConfig,
+    GenerationConfig,
+    extract_quant_label,
+)
+from speculation_benchmark.quant import (
+    LoadedModelQuantInfo,
+    ResolvedQuant,
+    resolve_verified_quant,
+)
 from speculation_benchmark.publisher import publish_results
 from speculation_benchmark.suites.base import BenchmarkSample
 from speculation_benchmark.suites.loaders import load_all_suites
@@ -69,27 +78,110 @@ class BenchmarkRunResult:
     hub_urls: dict[str, str] = field(default_factory=dict)
 
 
+def _resolve_target_fields(
+    config: BenchmarkConfig,
+    detected_target_file: str | None = None,
+    target_quant_info: LoadedModelQuantInfo | None = None,
+) -> tuple[str, ResolvedQuant]:
+    """Resolve `(model_file, ResolvedQuant)` for the target model."""
+    target_file = config.model.resolve_model_file(
+        detected_target_file or (target_quant_info.file_name if target_quant_info else None)
+    )
+    inferred = extract_quant_label(config.model.model_repo, target_file or None)
+    resolved = resolve_verified_quant(
+        role="target",
+        explicit_quant=config.model.model_quant,
+        inferred_quant=inferred,
+        verified_info=target_quant_info,
+    )
+    return target_file, resolved
+
+
 def _resolve_speculator_fields(
     config: BenchmarkConfig,
     detected_speculator_file: str | None = None,
-) -> tuple[str, str, bool | None]:
-    """Resolve `(speculator_file, speculator_quant, speculator_is_quantized)` for dataset rows."""
-    spec_file = config.model.resolve_speculator_file(detected_speculator_file)
-    spec_quant = config.model.resolve_speculator_quant(detected_speculator_file)
-    return spec_file, spec_quant or "", is_quantized_label(spec_quant)
+    draft_quant_info: LoadedModelQuantInfo | None = None,
+    target_quant_resolved: str | None = None,
+) -> tuple[str, ResolvedQuant]:
+    """Resolve `(speculator_file, ResolvedQuant)` for the drafter/speculator."""
+    spec_file = config.model.resolve_speculator_file(
+        detected_speculator_file
+        or (
+            draft_quant_info.file_name
+            if draft_quant_info and draft_quant_info.source not in ("target_gguf_mtp", "target_gguf", "target_props", "target_props+gguf", "target_runtime")
+            else None
+        )
+    )
+    if (
+        not config.model.has_draft_speculator
+        and not config.model.speculator_quant
+        and draft_quant_info is None
+    ):
+        return spec_file, ResolvedQuant(
+            quant=None,
+            is_quantized=None,
+            verified_quant=None,
+            source="",
+            verified=False,
+        )
+
+    if config.model.speculator_repo or config.model.speculator_file:
+        inferred = extract_quant_label(
+            config.model.speculator_repo,
+            config.model.speculator_file,
+        ) or extract_quant_label(None, detected_speculator_file)
+        fallback = None
+    elif detected_speculator_file:
+        inferred = extract_quant_label(None, detected_speculator_file)
+        fallback = target_quant_resolved or config.model.resolved_model_quant
+    else:
+        inferred = None
+        fallback = (
+            target_quant_resolved or config.model.resolved_model_quant
+            if config.model.has_draft_speculator
+            else None
+        )
+
+    resolved = resolve_verified_quant(
+        role="drafter",
+        explicit_quant=config.model.speculator_quant,
+        inferred_quant=inferred,
+        fallback_quant=fallback,
+        verified_info=draft_quant_info,
+    )
+    return spec_file, resolved
+
+
+def _backfill_target_metadata(
+    rows: list[dict[str, Any]],
+    model_file: str,
+    target_resolved: ResolvedQuant,
+) -> None:
+    """Update earlier rows once runtime inspection confirms target file/quant metadata."""
+    for row in rows:
+        row["model_file"] = model_file
+        row["model_quant"] = target_resolved.quant or ""
+        row["is_quantized"] = target_resolved.is_quantized
+        if "model_quant_verified" in row:
+            row["model_quant_verified"] = target_resolved.verified_quant or ""
+            row["model_quant_source"] = target_resolved.source
+            if row.get("draft_n_max") == 0 and target_resolved.verified:
+                row["quant_verified"] = True
 
 
 def _backfill_speculator_metadata(
     rows: list[dict[str, Any]],
     spec_file: str,
-    spec_quant: str,
-    spec_is_quantized: bool | None,
+    spec_resolved: ResolvedQuant,
 ) -> None:
-    """Update earlier rows (e.g. baseline draft_n_max=0) once runtime logs confirm the draft file."""
+    """Update earlier rows (e.g. baseline draft_n_max=0) once runtime logs/GGUF confirm the draft model."""
     for row in rows:
         row["speculator_file"] = spec_file
-        row["speculator_quant"] = spec_quant
-        row["speculator_is_quantized"] = spec_is_quantized
+        row["speculator_quant"] = spec_resolved.quant or ""
+        row["speculator_is_quantized"] = spec_resolved.is_quantized
+        if "speculator_quant_verified" in row:
+            row["speculator_quant_verified"] = spec_resolved.verified_quant or ""
+            row["speculator_quant_source"] = spec_resolved.source
 
 
 def _compute_tps_metrics(
@@ -188,7 +280,10 @@ def aggregate_summary_row(
     capability: str,
     draft_n_max: int,
     effective_draft_n_max: int | None = None,
+    detected_target_file: str | None = None,
     detected_speculator_file: str | None = None,
+    target_quant_info: LoadedModelQuantInfo | None = None,
+    draft_quant_info: LoadedModelQuantInfo | None = None,
     speculation_status: SpeculationStatus | None = None,
     timestamp_utc: str,
     hardware: str,
@@ -220,12 +315,44 @@ def aggregate_summary_row(
 
     source_datasets = sorted({str(row["source_dataset"]) for row in sample_rows})
     spec_type = "none" if draft_n_max == 0 else config.model.resolved_spec_type
-    spec_file, spec_quant, spec_is_quantized = _resolve_speculator_fields(
+
+    eff_target_q_info = target_quant_info or (
+        speculation_status.target_quant_info if speculation_status is not None else None
+    )
+    eff_draft_q_info = draft_quant_info or (
+        speculation_status.draft_quant_info if speculation_status is not None else None
+    )
+    eff_target_file = detected_target_file or (
+        speculation_status.loaded_target_file if speculation_status is not None else None
+    )
+    model_file, target_resolved = _resolve_target_fields(
         config,
-        detected_speculator_file,
+        detected_target_file=eff_target_file,
+        target_quant_info=eff_target_q_info,
+    )
+    spec_file, spec_resolved = _resolve_speculator_fields(
+        config,
+        detected_speculator_file=detected_speculator_file,
+        draft_quant_info=eff_draft_q_info,
+        target_quant_resolved=target_resolved.quant,
     )
 
     warnings: list[str] = list(speculation_status.warnings) if speculation_status is not None else []
+    if eff_target_q_info is not None:
+        warnings.extend(eff_target_q_info.warnings)
+    if target_resolved.mismatch_warning:
+        warnings.append(target_resolved.mismatch_warning)
+    if draft_n_max > 0:
+        if eff_draft_q_info is not None:
+            warnings.extend(eff_draft_q_info.warnings)
+        if spec_resolved.mismatch_warning:
+            warnings.append(spec_resolved.mismatch_warning)
+
+    if draft_n_max == 0 or not config.model.has_draft_speculator:
+        quant_verified = bool(target_resolved.verified)
+    else:
+        quant_verified = bool(target_resolved.verified and spec_resolved.verified)
+
     silent_fallback = bool(speculation_status.silent_fallback) if speculation_status is not None else False
 
     rep_ratios = [
@@ -283,13 +410,18 @@ def aggregate_summary_row(
         "llama_version": llama_version,
         "hardware": hardware,
         "model_repo": config.model.model_repo,
-        "model_file": config.model.model_file or "",
-        "model_quant": config.model.resolved_model_quant or "",
-        "is_quantized": config.model.is_quantized,
+        "model_file": model_file,
+        "model_quant": target_resolved.quant or "",
+        "model_quant_verified": target_resolved.verified_quant or "",
+        "model_quant_source": target_resolved.source,
+        "is_quantized": target_resolved.is_quantized,
         "speculator_repo": config.model.effective_speculator_repo,
         "speculator_file": spec_file,
-        "speculator_quant": spec_quant,
-        "speculator_is_quantized": spec_is_quantized,
+        "speculator_quant": spec_resolved.quant or "",
+        "speculator_quant_verified": spec_resolved.verified_quant or "",
+        "speculator_quant_source": spec_resolved.source,
+        "speculator_is_quantized": spec_resolved.is_quantized,
+        "quant_verified": quant_verified,
         "speculator_mode": config.model.speculator_mode,
         "spec_type": spec_type,
         "active_spec_type": active_spec_type,
@@ -639,6 +771,9 @@ def render_summary_table(summary_rows: list[dict[str, Any]], console: Console) -
             flags.append(f"[yellow]FINISH_DIFF({row['finish_reason_mismatch_count']}/{matched})[/yellow]")
         if int(row.get("degenerate_output_count") or 0) > 0:
             flags.append(f"[yellow]LOOP({row['degenerate_output_count']}/{row.get('samples_ok') or 0})[/yellow]")
+        warn_text = str(row.get("verification_warnings") or "").lower()
+        if "quantization mismatch" in warn_text or "gguf header" in warn_text:
+            flags.append("[yellow]QUANT_MISMATCH[/yellow]")
         if eff_n is not None and eff_n != row["draft_n_max"]:
             flags.append("[yellow]CLAMPED[/yellow]")
         status_label = ", ".join(flags) if flags else "[green]OK[/green]"
@@ -694,14 +829,18 @@ def run_benchmark(
             log_dir=run_dir / "logs",
         )
 
+    detected_target_file: str | None = None
     detected_speculator_file: str | None = None
+    verified_target_q_info: LoadedModelQuantInfo | None = None
+    verified_draft_q_info: LoadedModelQuantInfo | None = None
     if owns_backend:
         detected_speculator_file = discover_hf_sidecar_file(
             config.model,
             hf_token=config.server.hf_token,
         )
         if detected_speculator_file:
-            _, pre_quant, _ = _resolve_speculator_fields(config, detected_speculator_file)
+            _, pre_spec_resolved = _resolve_speculator_fields(config, detected_speculator_file)
+            pre_quant = pre_spec_resolved.quant or ""
             console.print(
                 f"[dim]Auto-discovered speculator sidecar:[/dim] {detected_speculator_file}"
                 + (f" (quant={pre_quant})" if pre_quant else "")
@@ -723,38 +862,98 @@ def run_benchmark(
                 f"speculator={config.model.effective_speculator_repo})"
             )
             backend.start(draft_n_max=draft_n_max)
+            get_status = getattr(backend, "speculation_status", None)
+            spec_status: SpeculationStatus | None = get_status() if callable(get_status) else None
+
+            get_target_file = getattr(backend, "detected_target_file", None)
+            runtime_target_file = get_target_file() if callable(get_target_file) else None
+            if not runtime_target_file and spec_status is not None:
+                runtime_target_file = spec_status.loaded_target_file
+
+            get_target_q = getattr(backend, "target_quant_info", None)
+            step_target_q: LoadedModelQuantInfo | None = get_target_q() if callable(get_target_q) else None
+            if step_target_q is None and spec_status is not None:
+                step_target_q = spec_status.target_quant_info
+
+            target_meta_updated = False
+            if runtime_target_file and runtime_target_file != detected_target_file:
+                detected_target_file = runtime_target_file
+                target_meta_updated = True
+            if step_target_q is not None and step_target_q != verified_target_q_info:
+                verified_target_q_info = step_target_q
+                target_meta_updated = True
+
+            model_file, target_resolved = _resolve_target_fields(
+                config,
+                detected_target_file=detected_target_file,
+                target_quant_info=verified_target_q_info,
+            )
+            if target_meta_updated:
+                _backfill_target_metadata(all_summary_rows, model_file, target_resolved)
+                _backfill_target_metadata(all_sample_rows, model_file, target_resolved)
+                if target_resolved.verified:
+                    v_note = (
+                        f" (verified={target_resolved.verified_quant}, source={target_resolved.source})"
+                        if target_resolved.verified_quant and target_resolved.verified_quant != target_resolved.quant
+                        else f" (source={target_resolved.source})"
+                    )
+                    console.print(
+                        f"  [dim]Verified loaded target:[/dim] {model_file or config.model.model_repo} "
+                        f"quant={target_resolved.quant or 'unknown'}{v_note}"
+                    )
+            if target_resolved.mismatch_warning:
+                console.print(f"  [yellow]Quantization mismatch:[/yellow] {target_resolved.mismatch_warning}")
+
+            step_draft_q: LoadedModelQuantInfo | None = None
+            spec_meta_updated = False
             if draft_n_max > 0:
                 get_detected = getattr(backend, "detected_speculator_file", None)
                 runtime_spec_file = get_detected() if callable(get_detected) else None
+                if not runtime_spec_file and spec_status is not None:
+                    runtime_spec_file = spec_status.loaded_draft_file
                 if runtime_spec_file and runtime_spec_file != detected_speculator_file:
                     detected_speculator_file = runtime_spec_file
-                    spec_file, spec_quant, spec_is_quantized = _resolve_speculator_fields(
-                        config,
-                        detected_speculator_file,
-                    )
-                    _backfill_speculator_metadata(
-                        all_summary_rows,
-                        spec_file,
-                        spec_quant,
-                        spec_is_quantized,
-                    )
-                    _backfill_speculator_metadata(
-                        all_sample_rows,
-                        spec_file,
-                        spec_quant,
-                        spec_is_quantized,
+                    spec_meta_updated = True
+
+                get_draft_q = getattr(backend, "draft_quant_info", None)
+                step_draft_q = get_draft_q() if callable(get_draft_q) else None
+                if step_draft_q is None and spec_status is not None:
+                    step_draft_q = spec_status.draft_quant_info
+                if step_draft_q is not None and step_draft_q != verified_draft_q_info:
+                    verified_draft_q_info = step_draft_q
+                    spec_meta_updated = True
+
+            spec_file, spec_resolved = _resolve_speculator_fields(
+                config,
+                detected_speculator_file=detected_speculator_file,
+                draft_quant_info=verified_draft_q_info,
+                target_quant_resolved=target_resolved.quant,
+            )
+            if spec_meta_updated:
+                _backfill_speculator_metadata(all_summary_rows, spec_file, spec_resolved)
+                _backfill_speculator_metadata(all_sample_rows, spec_file, spec_resolved)
+                if spec_resolved.verified:
+                    v_note = (
+                        f" (verified={spec_resolved.verified_quant}, source={spec_resolved.source})"
+                        if spec_resolved.verified_quant and spec_resolved.verified_quant != spec_resolved.quant
+                        else f" (source={spec_resolved.source})"
                     )
                     console.print(
-                        f"  [dim]Detected loaded speculator:[/dim] {spec_file}"
-                        + (f" (quant={spec_quant})" if spec_quant else "")
+                        f"  [dim]Verified loaded speculator:[/dim] {spec_file or config.model.effective_speculator_repo} "
+                        f"quant={spec_resolved.quant or 'unknown'}{v_note}"
                     )
+                elif spec_file:
+                    console.print(
+                        f"  [dim]Detected loaded speculator:[/dim] {spec_file}"
+                        + (f" (quant={spec_resolved.quant})" if spec_resolved.quant else "")
+                    )
+            if draft_n_max > 0 and spec_resolved.mismatch_warning:
+                console.print(f"  [yellow]Quantization mismatch:[/yellow] {spec_resolved.mismatch_warning}")
 
-            spec_file, spec_quant, spec_is_quantized = _resolve_speculator_fields(
-                config,
-                detected_speculator_file,
-            )
-            get_status = getattr(backend, "speculation_status", None)
-            spec_status: SpeculationStatus | None = get_status() if callable(get_status) else None
+            model_quant = target_resolved.quant or ""
+            model_is_quantized = target_resolved.is_quantized
+            spec_quant = spec_resolved.quant or ""
+            spec_is_quantized = spec_resolved.is_quantized
 
             effective_draft_n = backend.effective_draft_n_max()
             if effective_draft_n is None:
@@ -823,9 +1022,9 @@ def run_benchmark(
                                 "llama_version": llama_version,
                                 "hardware": hardware,
                                 "model_repo": config.model.model_repo,
-                                "model_file": config.model.model_file or "",
-                                "model_quant": config.model.resolved_model_quant or "",
-                                "is_quantized": config.model.is_quantized,
+                                "model_file": model_file,
+                                "model_quant": model_quant,
+                                "is_quantized": model_is_quantized,
                                 "speculator_repo": config.model.effective_speculator_repo,
                                 "speculator_file": spec_file,
                                 "speculator_quant": spec_quant,
@@ -874,9 +1073,9 @@ def run_benchmark(
                                 "llama_version": llama_version,
                                 "hardware": hardware,
                                 "model_repo": config.model.model_repo,
-                                "model_file": config.model.model_file or "",
-                                "model_quant": config.model.resolved_model_quant or "",
-                                "is_quantized": config.model.is_quantized,
+                                "model_file": model_file,
+                                "model_quant": model_quant,
+                                "is_quantized": model_is_quantized,
                                 "speculator_repo": config.model.effective_speculator_repo,
                                 "speculator_file": spec_file,
                                 "speculator_quant": spec_quant,
@@ -924,7 +1123,10 @@ def run_benchmark(
                         capability=capability,
                         draft_n_max=draft_n_max,
                         effective_draft_n_max=effective_draft_n,
+                        detected_target_file=detected_target_file,
                         detected_speculator_file=detected_speculator_file,
+                        target_quant_info=verified_target_q_info,
+                        draft_quant_info=verified_draft_q_info,
                         speculation_status=spec_status,
                         timestamp_utc=timestamp_utc,
                         hardware=hardware,

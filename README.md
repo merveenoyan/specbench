@@ -13,7 +13,7 @@ For every `(model, speculator, capability, draft_n_max)` run:
 - **Acceptance rate** — pooled and per-sample token acceptance straight from `llama-server` timings.
 - **Real speedup** — decode/prefill throughput (`tok/s`), latency, and `speedup_vs_baseline` vs. `draft_n_max = 0`.
 - **Memory overhead** — peak GPU VRAM and extra memory added by the drafter (works on discrete NVIDIA GPUs and unified-memory systems like DGX Spark).
-- **Effective draft length & quant metadata** — tracks requested vs. clamped `effective_draft_n_max` (e.g., DFlash block size) plus target and drafter quantizations.
+- **Effective draft length & verified quant metadata** — tracks requested vs. clamped `effective_draft_n_max` (e.g., DFlash block size) and verifies actual loaded target and drafter quantizations from `llama-server` `/props`, GGUF headers/tensors, and startup logs rather than relying solely on filenames.
 
 ## Installation
 
@@ -195,7 +195,7 @@ samples = load_dataset("merve/drafter-bench", "samples", split="train")
 <details>
 <summary>Full schema columns</summary>
 
-- **`summary`** *(one row per run, capability, and `draft_n_max`)*: `run_id`, `timestamp_utc`, `backend`, `llama_version`, `hardware`, `model_repo`, `model_file`, `model_quant`, `is_quantized`, `speculator_repo`, `speculator_file`, `speculator_quant`, `speculator_is_quantized`, `speculator_mode`, `spec_type`, `draft_n_max`, `effective_draft_n_max`, `capability`, `source_datasets`, `samples_total`, `samples_ok`, `samples_failed`, `total_prompt_tokens`, `total_predicted_tokens`, `total_draft_n`, `total_draft_n_accepted`, `acceptance_rate`, `mean_sample_acceptance_rate`, `avg_prompt_per_second`, `avg_predicted_per_second`, `avg_latency_s`, `speedup_vs_baseline`, `gpu_memory_peak_mib`, `speculator_extra_gpu_memory_mib`, `max_tokens`, `temperature`.
+- **`summary`** *(one row per run, capability, and `draft_n_max`)*: `run_id`, `timestamp_utc`, `backend`, `llama_version`, `hardware`, `model_repo`, `model_file`, `model_quant`, `model_quant_verified`, `model_quant_source`, `is_quantized`, `speculator_repo`, `speculator_file`, `speculator_quant`, `speculator_quant_verified`, `speculator_quant_source`, `speculator_is_quantized`, `quant_verified`, `speculator_mode`, `spec_type`, `active_spec_type`, `draft_n_max`, `effective_draft_n_max`, `silent_fallback`, `verification_warnings`, `capability`, `source_datasets`, `samples_total`, `samples_ok`, `samples_failed`, `total_prompt_tokens`, `total_predicted_tokens`, `total_draft_n`, `total_draft_n_accepted`, `acceptance_rate`, `mean_sample_acceptance_rate`, `avg_prompt_per_second`, `avg_predicted_per_second`, `avg_latency_s`, `speedup_vs_baseline`, `gpu_memory_peak_mib`, `speculator_extra_gpu_memory_mib`, `max_tokens`, `temperature`.
 - **`samples`** *(one row per prompt)*: `draft_n`, `draft_n_accepted`, `acceptance_rate`, `prompt_tokens`, `predicted_tokens`, `prompt_per_second`, `predicted_per_second`, `latency_s`, `finish_reason`, `ok`, `error`, plus model/speculator/quant metadata.
 
 </details>

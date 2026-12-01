@@ -311,6 +311,156 @@ def test_load_aa_briefcase_lite_preset(tmp_path: Path, monkeypatch: Any) -> None
     assert "market_overview.pdf" in user_text
 
 
+def test_load_aa_briefcase_lite_expands_to_20_balanced_samples(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    task_specs = [
+        ("w1_t1", ["market_overview.tex", "market_overview.pdf"], "Task 1 market overview."),
+        ("w1_t2", ["market_model.xlsx"], "Task 2 market model."),
+        ("w1_t3", ["target_assessment.pptx"], "Task 3 target assessment."),
+        ("w1_t4", ["briefing.mp4", "briefing.srt"], "Task 4 executive briefing."),
+    ]
+    task_rows = []
+    files: dict[str, str] = {
+        "summary_docs/scenario_overview.md": "Halberd Capital Partners due diligence on Aurora Eggs.",
+        "summary_docs/week_1/week_1_overview.md": "Week 1 pre-LOI commercial diligence.",
+    }
+    check_rows: list[dict[str, Any]] = []
+    for t_idx, (tid, delivs, brief) in enumerate(task_specs, start=1):
+        task_rows.append(
+            {
+                "task_id": tid,
+                "week": 1,
+                "task_md_path": f"tasks/{tid}.md",
+                "deliverable_filenames": delivs,
+                "shared_files": ["source_files/shared/a.pdf"],
+                "week_files": ["source_files/week/b.eml"],
+                "scenario_overview_path": "summary_docs/scenario_overview.md",
+                "week_overview_path": "summary_docs/week_1/week_1_overview.md",
+            }
+        )
+        files[f"tasks/{tid}.md"] = f"{brief}\n\n## Deliverable\n\n**Filenames:** {', '.join(delivs)}\n"
+        # 1 Critical Insight (C) + 4 substantive Accuracy (A) checks per task = 20 substantive checks
+        target_ref = "`briefing.mp4` and/or `briefing.srt`" if tid == "w1_t4" else f"`{delivs[0]}`"
+        check_rows.append(
+            {
+                "check_id": f"W1-T{t_idx}-C-01",
+                "task_id": tid,
+                "week": 1,
+                "check_type": "C",
+                "scoring_type": "binary",
+                "taskdoer_output_file": ", ".join(delivs),
+                "files_needed": ["shared/transcript.pdf", "week/broker.eml"],
+                "check_description": (
+                    f"This check verifies that {target_ref} reconciles the contradiction for {tid}. "
+                    "All sub-criteria must pass; failure on any one fails the check."
+                ),
+                "specific_file_locations": f"Verbatim evidence for {tid} contradiction.",
+            }
+        )
+        for a_idx in range(1, 5):
+            check_rows.append(
+                {
+                    "check_id": f"W1-T{t_idx}-A-0{a_idx}",
+                    "task_id": tid,
+                    "week": 1,
+                    "check_type": "A",
+                    "scoring_type": "binary",
+                    "taskdoer_output_file": ", ".join(delivs),
+                    "files_needed": ["shared/report.pdf"],
+                    "check_description": f"This check verifies that {target_ref} quantifies analytical metric {a_idx} for {tid}.",
+                    "specific_file_locations": f"Verbatim quote {a_idx} for {tid}.",
+                }
+            )
+        # Pairwise check and pure format gate must be excluded
+        check_rows.append(
+            {
+                "check_id": f"W1-T{t_idx}-AQ-01",
+                "task_id": tid,
+                "week": 1,
+                "check_type": "AQ",
+                "scoring_type": "pairwise",
+                "taskdoer_output_file": ", ".join(delivs),
+                "files_needed": ["shared/report.pdf"],
+                "check_description": f"Pairwise quality comparison for {tid}.",
+                "specific_file_locations": "Pairwise notes.",
+            }
+        )
+        check_rows.append(
+            {
+                "check_id": f"W1-T{t_idx}-A-99",
+                "task_id": tid,
+                "week": 1,
+                "check_type": "A",
+                "scoring_type": "binary",
+                "taskdoer_output_file": ", ".join(delivs),
+                "files_needed": ["week/template.docx"],
+                "check_description": "Clean rendering (Graderside quality gate; no source-pool files).",
+                "specific_file_locations": "Template formatting rule.",
+            }
+        )
+
+    files["tasks.jsonl"] = "\n".join(json.dumps(r) for r in task_rows) + "\n"
+    files["checks.jsonl"] = "\n".join(json.dumps(r) for r in check_rows) + "\n"
+    for rel, content in files.items():
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    downloaded: list[str] = []
+
+    def fake_download(*, repo_id: str, filename: str, repo_type: str) -> str:
+        assert repo_id == "ArtificialAnalysis/AA-Briefcase-Lite"
+        assert repo_type == "dataset"
+        downloaded.append(filename)
+        return str(tmp_path / filename)
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_download)
+
+    # Default limit=20 returns 20 balanced evidence-backed workstreams (5 per task).
+    samples_20 = load_suite(
+        SuiteSpec(capability="knowledge_work", source="preset:knowledge-work")
+    )
+    assert len(samples_20) == 20
+    assert all(s.source_dataset == "ArtificialAnalysis/AA-Briefcase-Lite[checks]" for s in samples_20)
+    # First 4 samples must be the interleaved Critical Insight (C) checks across all 4 tasks.
+    assert [s.sample_id for s in samples_20[:4]] == [
+        "W1-T1-C-01",
+        "W1-T2-C-01",
+        "W1-T3-C-01",
+        "W1-T4-C-01",
+    ]
+    # Evenly balanced: 5 evidence-backed workstreams per parent task.
+    per_task_counts = {tid: sum(1 for s in samples_20 if s.metadata["task_id"] == tid) for tid, _, _ in task_specs}
+    assert per_task_counts == {"w1_t1": 5, "w1_t2": 5, "w1_t3": 5, "w1_t4": 5}
+    # Pairwise and format-gate checks are excluded.
+    all_ids = {s.sample_id for s in samples_20}
+    assert not any("-AQ-" in sid or sid.endswith("-99") for sid in all_ids)
+
+    # Grader boilerplate and binary deliverable filenames are cleanly reframed for single-turn text authoring.
+    t4_prompt = samples_20[3].messages[-1]["content"]
+    assert '<diligence_brief id="W1-T4-C-01"' in t4_prompt
+    assert "Ensure that the executive briefing script reconciles the contradiction for w1_t4." in t4_prompt
+    assert "This check verifies" not in t4_prompt
+    assert "fails the check" not in t4_prompt
+    assert "briefing.mp4" not in t4_prompt
+    assert "Verbatim evidence for w1_t4 contradiction." in t4_prompt
+    assert "Halberd Capital Partners" in t4_prompt
+    assert "Task 4 executive briefing." in t4_prompt
+    assert "authoring this deliverable section (not grading a submission)" in t4_prompt
+
+    # limit=None returns all 20 substantive binary checks; limit=4 returns 1 per task.
+    samples_all = load_suite(
+        SuiteSpec(capability="knowledge_work", source="preset:knowledge-work", limit=None)
+    )
+    assert len(samples_all) == 20
+
+    samples_4 = load_suite(
+        SuiteSpec(capability="knowledge_work", source="preset:aa-briefcase-lite", limit=4)
+    )
+    assert [s.sample_id for s in samples_4] == ["W1-T1-C-01", "W1-T2-C-01", "W1-T3-C-01", "W1-T4-C-01"]
+
+
 def test_draft_token_presets() -> None:
     default_cfg = BenchmarkConfig(model=ModelSpec(model_repo="org/m:Q4_K_M"))
     assert default_cfg.draft_tokens == [0, 4, 8, 12]
@@ -1155,6 +1305,202 @@ def test_hub_publishing_is_opt_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     res_publish = run_benchmark(cfg_publish, backend=FakeSpeculationBackend(), console=Console(quiet=True))
     assert pushed_calls == [("org/bench", "summary", True), ("org/bench", "samples", True)]
     assert set(res_publish.hub_urls.keys()) == {"summary", "samples"}
+
+
+def test_runner_verifies_target_and_drafter_quantizations_and_flags_mismatches(tmp_path: Path) -> None:
+    from speculation_benchmark.quant import LoadedModelQuantInfo
+    from speculation_benchmark.publisher import build_datasets
+
+    coding_path, _ = _make_local_suites(tmp_path)
+
+    class VerifiedQuantBackend(FakeSpeculationBackend):
+        def __init__(
+            self,
+            *,
+            target_info: LoadedModelQuantInfo | None = None,
+            draft_info: LoadedModelQuantInfo | None = None,
+            detected_speculator_file: str | None = None,
+        ) -> None:
+            super().__init__(detected_speculator_file=detected_speculator_file)
+            self._target_info = target_info
+            self._draft_info = draft_info
+
+        def detected_target_file(self) -> str | None:
+            return self._target_info.file_name if self._target_info else None
+
+        def target_quant_info(self) -> LoadedModelQuantInfo | None:
+            return self._target_info
+
+        def draft_quant_info(self) -> LoadedModelQuantInfo | None:
+            return self._draft_info if self.current_draft_n > 0 else None
+
+    # 1) Dynamic Q4_K_XL target verified against GGUF Q4_K_M + Q4_K_M drafter: no false mismatch.
+    cfg_dynamic = BenchmarkConfig(
+        run_id="test-verified-dynamic",
+        model=ModelSpec(
+            model_repo="meta-models/Muse-Glimmer-30B-GGUF:Q4_K_XL",
+            spec_type="draft-dflash",
+        ),
+        draft_tokens=[0, 4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+    res_dyn = run_benchmark(
+        cfg_dynamic,
+        backend=VerifiedQuantBackend(
+            target_info=LoadedModelQuantInfo(
+                file_name="Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL.gguf",
+                verified_quant="Q4_K_M",
+                verified_is_quantized=True,
+                source="props+gguf",
+            ),
+            draft_info=LoadedModelQuantInfo(
+                file_name="dflash-Muse-Glimmer-30B-Q4_K_M.gguf",
+                verified_quant="Q4_K_M",
+                verified_is_quantized=True,
+                source="gguf",
+            ),
+            detected_speculator_file="dflash-Muse-Glimmer-30B-Q4_K_M.gguf",
+        ),
+        console=Console(quiet=True),
+    )
+    by_n = {row["draft_n_max"]: row for row in res_dyn.summary_rows}
+    assert by_n[0]["model_file"] == "Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL.gguf"
+    assert by_n[0]["model_quant"] == "Q4_K_XL"
+    assert by_n[0]["model_quant_verified"] == "Q4_K_M"
+    assert by_n[0]["model_quant_source"] == "props+gguf"
+    assert by_n[0]["is_quantized"] is True
+    assert by_n[0]["quant_verified"] is True
+    # Baseline row backfilled with verified drafter metadata from draft_n_max=4.
+    assert by_n[0]["speculator_quant"] == "Q4_K_M"
+    assert by_n[0]["speculator_quant_verified"] == "Q4_K_M"
+    assert by_n[0]["speculator_quant_source"] == "gguf"
+    assert by_n[4]["quant_verified"] is True
+    assert "quantization mismatch" not in by_n[4]["verification_warnings"].lower()
+    assert "gguf header" not in by_n[4]["verification_warnings"].lower()
+
+    # 2) Misleading filenames/tags: actual loaded target is BF16 and drafter is Q4_K_M despite Q8_0 claims.
+    cfg_mismatch = BenchmarkConfig(
+        run_id="test-verified-mismatch",
+        model=ModelSpec(
+            model_repo="org/target-GGUF:Q8_0",
+            spec_type="draft-dflash",
+        ),
+        draft_tokens=[0, 4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+    res_mis = run_benchmark(
+        cfg_mismatch,
+        backend=VerifiedQuantBackend(
+            target_info=LoadedModelQuantInfo(
+                file_name="target-misnamed-Q8_0.gguf",
+                verified_quant="BF16",
+                verified_is_quantized=False,
+                source="props+gguf",
+            ),
+            draft_info=LoadedModelQuantInfo(
+                file_name="dflash-misnamed-Q8_0.gguf",
+                verified_quant="Q4_K_M",
+                verified_is_quantized=True,
+                source="gguf",
+            ),
+            detected_speculator_file="dflash-misnamed-Q8_0.gguf",
+        ),
+        console=Console(quiet=True),
+    )
+    mis_by_n = {row["draft_n_max"]: row for row in res_mis.summary_rows}
+    for n in (0, 4):
+        assert mis_by_n[n]["model_quant"] == "BF16"
+        assert mis_by_n[n]["is_quantized"] is False
+        assert mis_by_n[n]["model_quant_verified"] == "BF16"
+        assert mis_by_n[n]["speculator_quant"] == "Q4_K_M"
+        assert mis_by_n[n]["speculator_is_quantized"] is True
+        assert mis_by_n[n]["speculator_quant_verified"] == "Q4_K_M"
+    assert "Target quantization mismatch" in mis_by_n[0]["verification_warnings"]
+    assert "Target quantization mismatch" in mis_by_n[4]["verification_warnings"]
+    assert "Drafter quantization mismatch" in mis_by_n[4]["verification_warnings"]
+    for srow in res_mis.sample_rows:
+        assert srow["model_quant"] == "BF16"
+        assert srow["is_quantized"] is False
+        assert srow["speculator_quant"] == "Q4_K_M"
+        assert srow["speculator_is_quantized"] is True
+
+    summary_ds, samples_ds = build_datasets(res_mis.summary_rows, res_mis.sample_rows)
+    assert len(summary_ds) == 2 and len(samples_ds) == 2
+
+    # 3) No quant in repo or filenames -> filled cleanly from runtime/GGUF verification with no warning.
+    cfg_unlabeled = BenchmarkConfig(
+        run_id="test-verified-unlabeled",
+        model=ModelSpec(model_repo="org/custom-model", spec_type="draft-dflash"),
+        draft_tokens=[4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+    res_unlabeled = run_benchmark(
+        cfg_unlabeled,
+        backend=VerifiedQuantBackend(
+            target_info=LoadedModelQuantInfo(
+                file_name="weights.gguf",
+                verified_quant="Q6_K",
+                verified_is_quantized=True,
+                source="props+gguf",
+            ),
+            draft_info=LoadedModelQuantInfo(
+                file_name="dflash-weights.gguf",
+                verified_quant="BF16",
+                verified_is_quantized=False,
+                source="gguf",
+            ),
+            detected_speculator_file="dflash-weights.gguf",
+        ),
+        console=Console(quiet=True),
+    )
+    u_row = res_unlabeled.summary_rows[0]
+    assert u_row["model_file"] == "weights.gguf"
+    assert u_row["model_quant"] == "Q6_K"
+    assert u_row["is_quantized"] is True
+    assert u_row["speculator_file"] == "dflash-weights.gguf"
+    assert u_row["speculator_quant"] == "BF16"
+    assert u_row["speculator_is_quantized"] is False
+    assert u_row["quant_verified"] is True
+    assert u_row["verification_warnings"] == ""
+
+    # 4) Bundled in-file MTP where MTP head tensors are BF16 inside a Q4_K_M target GGUF.
+    cfg_mtp = BenchmarkConfig(
+        run_id="test-verified-bundled-mtp",
+        model=ModelSpec(model_repo="org/qwen-mtp-GGUF:Q4_K_M", spec_type="draft-mtp"),
+        draft_tokens=[4],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out", dry_run=True),
+    )
+    res_mtp = run_benchmark(
+        cfg_mtp,
+        backend=VerifiedQuantBackend(
+            target_info=LoadedModelQuantInfo(
+                file_name="Qwen-MTP-Q4_K_M.gguf",
+                verified_quant="Q4_K_M",
+                verified_is_quantized=True,
+                source="props+gguf",
+            ),
+            draft_info=LoadedModelQuantInfo(
+                file_name="Qwen-MTP-Q4_K_M.gguf",
+                verified_quant="BF16",
+                verified_is_quantized=False,
+                source="target_gguf_mtp",
+            ),
+        ),
+        console=Console(quiet=True),
+    )
+    mtp_row = res_mtp.summary_rows[0]
+    assert mtp_row["model_quant"] == "Q4_K_M"
+    assert mtp_row["is_quantized"] is True
+    assert mtp_row["speculator_quant"] == "BF16"
+    assert mtp_row["speculator_is_quantized"] is False
+    assert mtp_row["speculator_quant_verified"] == "BF16"
+    assert mtp_row["speculator_quant_source"] == "target_gguf_mtp"
+    assert mtp_row["quant_verified"] is True
+    assert mtp_row["verification_warnings"] == ""
 
 
 

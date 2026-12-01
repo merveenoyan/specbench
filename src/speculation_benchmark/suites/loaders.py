@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -107,12 +108,16 @@ SUITE_PRESETS: dict[str, SuitePreset] = {
     ),
     "aa-briefcase-lite": SuitePreset(
         name="aa-briefcase-lite",
-        description="Artificial Analysis AA-Briefcase-Lite (4 commercial due-diligence knowledge-work tasks)",
+        description=(
+            "Artificial Analysis AA-Briefcase-Lite (48 evidence-backed commercial due-diligence "
+            "workstreams; default 20 balanced samples)"
+        ),
         kind="aa_briefcase_lite",
         target="ArtificialAnalysis/AA-Briefcase-Lite",
         system_prompt=(
             "You are a senior private-equity analyst working on a commercial due-diligence engagement. "
-            "Produce a thorough, structured, publication-grade deliverable draft directly in your response."
+            "Write a thorough, structured, publication-grade deliverable directly in your response using "
+            "the provided scenario context and verbatim source evidence. Do not ask for files or tools."
         ),
     ),
     "knowledge-work": SuitePreset(
@@ -122,7 +127,8 @@ SUITE_PRESETS: dict[str, SuitePreset] = {
         target="ArtificialAnalysis/AA-Briefcase-Lite",
         system_prompt=(
             "You are a senior private-equity analyst working on a commercial due-diligence engagement. "
-            "Produce a thorough, structured, publication-grade deliverable draft directly in your response."
+            "Write a thorough, structured, publication-grade deliverable directly in your response using "
+            "the provided scenario context and verbatim source evidence. Do not ask for files or tools."
         ),
     ),
 }
@@ -547,12 +553,157 @@ def _load_hf_dataset(
     return samples
 
 
+_AA_BRIEFCASE_WRITTEN_FORMAT: dict[str, str] = {
+    "w1_t1": (
+        "a written market-structure overview section (structured Markdown tables, analytical "
+        "commentary, and optional LaTeX/TikZ specification)"
+    ),
+    "w1_t2": (
+        "a written market-sizing model section (structured Markdown tables, explicit formulas/"
+        "calculations, scenario assumptions, and sensitivity notes)"
+    ),
+    "w1_t3": (
+        "a written Investment Committee pre-read slide section (structured Markdown slide "
+        "outlines, tables, quantitative synthesis, and key risks)"
+    ),
+    "w1_t4": (
+        "a written executive briefing script (spoken narration and/or structured briefing "
+        "segments for the senior deal sponsor)"
+    ),
+}
+
+_AA_BRIEFCASE_GRADER_BOILERPLATE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\s*All (?:two |three |four |five |six )?sub-criteria must pass;[^\n.]*\.", re.IGNORECASE),
+    re.compile(r"\s*Both sub-criteria must pass;[^\n.]*\.", re.IGNORECASE),
+    re.compile(r"\s*All (?:two |three |four |five |six )?must pass\.?(?:\s*Failure on any one fails the check\.)?", re.IGNORECASE),
+    re.compile(r"\s*Both required\.", re.IGNORECASE),
+    re.compile(r"\s*All (?:three|four|five|six) required\.?", re.IGNORECASE),
+    re.compile(r"\s*This check verifies that the output meets all six sub-criteria below\.", re.IGNORECASE),
+)
+
+
+def _reframe_aa_briefcase_brief(raw_desc: str) -> str:
+    """Reframe a binary rubric check description into a clean authoring brief without grader phrasing."""
+    text = raw_desc.strip()
+    text = re.sub(r"^This check verifies that\s+", "Ensure that ", text, flags=re.IGNORECASE)
+    text = re.sub(r"`briefing\.mp4`\s+and/or\s+`briefing\.srt`", "the executive briefing script", text)
+    text = text.replace("`market_overview.tex`", "the market overview")
+    text = text.replace("`market_overview.pdf`", "the market overview")
+    text = text.replace("`market_model.xlsx`", "the market model")
+    text = text.replace("`target_assessment.pptx`", "the target assessment deck")
+    text = text.replace("`briefing.srt`", "the executive briefing script")
+    text = text.replace("`briefing.mp4`", "the executive briefing script")
+    text = text.replace(
+        "across the .srt subtitle text and any on-screen text in the .mp4 (chart labels, lower-thirds, title cards)",
+        "throughout the written executive briefing script",
+    )
+    text = text.replace(
+        "The audio narration is harder to grade for spelling and is NOT in scope - only the written / on-screen text. ",
+        "",
+    )
+    text = text.replace("in the .srt or on-screen text", "in the written script")
+    text = text.replace("written / on-screen text", "written text")
+    text = re.sub(
+        r"The deck must verify (?:all|both)(?: (?:three|four|five|six))?(?: of)?(?:\s*\([^)]*\))?:",
+        "The deliverable must cover:",
+        text,
+    )
+    text = re.sub(
+        r"The briefing must satisfy (?:all|both)(?: (?:three|four|five|six))?(?: of)?:",
+        "The executive briefing script must cover:",
+        text,
+    )
+    text = re.sub(
+        r"The briefing's open-questions section must satisfy (?:all|both)(?: of)?:",
+        "The open-questions section must cover:",
+        text,
+    )
+    text = re.sub(
+        r"The risk register must verify (?:all|both)(?: (?:three|four|five|six))?(?: of)?:",
+        "The risk register must cover:",
+        text,
+    )
+    for pattern in _AA_BRIEFCASE_GRADER_BOILERPLATE_PATTERNS:
+        text = pattern.sub("", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _strip_deliverable_filenames_section(task_markdown: str) -> str:
+    """Remove trailing binary-filename deliverable footers (e.g. `briefing.mp4`) from task context."""
+    return re.split(r"\n##\s+Deliverable\b", task_markdown, maxsplit=1)[0].strip()
+
+
+def _is_aa_briefcase_format_gate(check_row: dict[str, Any]) -> bool:
+    """Return True for pure rendering/formatting/audio-sync gates unsuitable as text prompts."""
+    desc = str(check_row.get("check_description") or "").lower()
+    if "graderside quality gate" in desc:
+        return True
+    if "us english spelling" in desc and "no-recommendation rule" in desc and len(check_row.get("files_needed") or []) <= 2:
+        return True
+    if "matches the spoken audio" in desc or "length band of approximately ten to twenty-five slides" in desc:
+        return True
+    if "render integrity and assumption traceability" in desc:
+        return True
+    return False
+
+
+def _interleave_aa_briefcase_checks(
+    check_rows: list[dict[str, Any]],
+    task_order: list[str],
+) -> list[dict[str, Any]]:
+    """Order substantive binary checks round-robin across tasks, prioritizing Critical Insight (`C`) checks."""
+    buckets: dict[str, list[dict[str, Any]]] = {tid: [] for tid in task_order}
+    for row in check_rows:
+        if row.get("scoring_type") != "binary":
+            continue
+        if _is_aa_briefcase_format_gate(row):
+            continue
+        desc = str(row.get("check_description") or "").strip()
+        evidence = str(row.get("specific_file_locations") or "").strip()
+        if not desc or not evidence:
+            continue
+        task_id = str(row.get("task_id") or "")
+        if task_id not in buckets:
+            buckets[task_id] = []
+        buckets[task_id].append(row)
+
+    ordered_tasks = list(task_order) + [tid for tid in buckets if tid not in task_order]
+    for tid in ordered_tasks:
+        buckets[tid].sort(
+            key=lambda r: (0 if str(r.get("check_type") or "") == "C" else 1, str(r.get("check_id") or ""))
+        )
+
+    interleaved: list[dict[str, Any]] = []
+    idx = 0
+    while True:
+        added = False
+        for tid in ordered_tasks:
+            if idx < len(buckets[tid]):
+                interleaved.append(buckets[tid][idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+    return interleaved
+
+
 def _load_aa_briefcase_lite(
     repo_id: str,
     spec: SuiteSpec,
     preset: SuitePreset,
 ) -> list[BenchmarkSample]:
-    """Load ArtificialAnalysis/AA-Briefcase-Lite tasks with inlined scenario, week, and task briefs."""
+    """Load ArtificialAnalysis/AA-Briefcase-Lite evidence-backed commercial due-diligence workstreams.
+
+    Each sample pairs the scenario/week/task context from `tasks.jsonl` with a substantive binary
+    diligence workstream from `checks.jsonl` and its verbatim source-pool excerpts
+    (`specific_file_locations`), reframed into a clean single-turn written authoring brief (no
+    grader-rubric phrasing or binary-file requirements). Samples are interleaved round-robin across
+    all 4 tasks (`w1_t1`..`w1_t4`), prioritizing Critical Insight (`C`) contradiction reconciliations
+    so the default `limit=20` produces 5 grounded samples per task (48 total available). Falls back
+    to `tasks.jsonl` only if `checks.jsonl` is unavailable.
+    """
     from huggingface_hub import hf_hub_download
 
     def _read_repo_text(filename: str) -> str:
@@ -570,53 +721,134 @@ def _load_aa_briefcase_lite(
         return text_cache[filename]
 
     sys_prompt = spec.system_prompt if spec.system_prompt is not None else preset.system_prompt
-    samples: list[BenchmarkSample] = []
+    task_context_by_id: dict[str, dict[str, Any]] = {}
+    task_order: list[str] = []
 
     for row in task_rows:
-        if spec.limit is not None and len(samples) >= spec.limit:
-            break
-
         task_id = str(row["task_id"])
-        scenario_overview = _cached_text(row["scenario_overview_path"])
-        week_overview = _cached_text(row["week_overview_path"])
-        task_brief = _cached_text(row["task_md_path"])
-        deliverables = row.get("deliverable_filenames") or []
-        source_files = [*(row.get("shared_files") or []), *(row.get("week_files") or [])]
+        task_order.append(task_id)
+        task_context_by_id[task_id] = {
+            "row": row,
+            "scenario_overview": _cached_text(row["scenario_overview_path"]),
+            "week_overview": _cached_text(row["week_overview_path"]),
+            "task_brief": _cached_text(row["task_md_path"]),
+            "deliverables": row.get("deliverable_filenames") or [],
+            "source_files": [*(row.get("shared_files") or []), *(row.get("week_files") or [])],
+        }
 
-        deliverables_block = "\n".join(f"- {name}" for name in deliverables)
-        sources_preview = "\n".join(f"- {path}" for path in source_files[:40])
-        if len(source_files) > 40:
-            sources_preview += f"\n- ... ({len(source_files) - 40} more source files)"
+    samples: list[BenchmarkSample] = []
 
-        prompt = (
-            f"<scenario_overview>\n{scenario_overview}\n</scenario_overview>\n\n"
-            f"<week_overview>\n{week_overview}\n</week_overview>\n\n"
-            f"<task_description>\n{task_brief}\n</task_description>\n\n"
-            f"<deliverables>\n{deliverables_block}\n</deliverables>\n\n"
-            f"<source_pool_index count=\"{len(source_files)}\">\n{sources_preview}\n</source_pool_index>\n\n"
-            "Draft the deliverable content and analytical plan for this task in detail, noting key assumptions "
-            "and confirmatory diligence questions."
-        )
+    try:
+        checks_text = _read_repo_text("checks.jsonl")
+    except FileNotFoundError:
+        checks_text = ""
 
-        messages, has_images = build_chat_messages(
-            prompt=prompt,
-            images=None,
-            system_prompt=sys_prompt,
-        )
-        samples.append(
-            BenchmarkSample(
-                sample_id=task_id,
-                capability=spec.capability,
-                source_dataset=f"{repo_id}[tasks]",
-                messages=messages,
-                has_images=has_images,
-                metadata={
-                    "week": str(row.get("week", "")),
-                    "deliverables": ", ".join(deliverables),
-                    "source_file_count": str(len(source_files)),
-                },
+    if checks_text:
+        check_rows = [json.loads(line) for line in checks_text.splitlines() if line.strip()]
+        ordered_checks = _interleave_aa_briefcase_checks(check_rows, task_order)
+
+        for check in ordered_checks:
+            if spec.limit is not None and len(samples) >= spec.limit:
+                break
+
+            check_id = str(check["check_id"])
+            task_id = str(check["task_id"])
+            ctx = task_context_by_id.get(task_id)
+            if ctx is None:
+                continue
+
+            check_type = str(check.get("check_type") or "")
+            output_file = str(
+                check.get("taskdoer_output_file") or ", ".join(ctx["deliverables"])
             )
-        )
+            files_needed = check.get("files_needed") or []
+            brief = _reframe_aa_briefcase_brief(str(check.get("check_description") or ""))
+            evidence = str(check.get("specific_file_locations") or "").strip()
+            parent_context = _strip_deliverable_filenames_section(ctx["task_brief"])
+            written_format = _AA_BRIEFCASE_WRITTEN_FORMAT.get(
+                task_id,
+                "a structured written analytical deliverable in Markdown",
+            )
+
+            prompt = (
+                f"<diligence_brief id=\"{check_id}\" task=\"{task_id}\" type=\"{check_type}\">\n"
+                f"{brief}\n"
+                f"</diligence_brief>\n\n"
+                f"<scenario_overview>\n{ctx['scenario_overview']}\n</scenario_overview>\n\n"
+                f"<week_overview>\n{ctx['week_overview']}\n</week_overview>\n\n"
+                f"<workstream_context>\n{parent_context}\n</workstream_context>\n\n"
+                f"<source_evidence files=\"{len(files_needed)}\">\n{evidence}\n</source_evidence>\n\n"
+                f"Write {written_format} directly in your response. You are authoring this deliverable section "
+                f"(not grading a submission) — do not request external files, tools, or binary outputs. "
+                f"Address every point in `<diligence_brief>`, ground every figure in `<source_evidence>` with "
+                f"explicit citations, reconcile cross-source contradictions, follow Halberd's reporting conventions, "
+                f"and surface key confirmatory diligence questions."
+            )
+
+            messages, has_images = build_chat_messages(
+                prompt=prompt,
+                images=None,
+                system_prompt=sys_prompt,
+            )
+            samples.append(
+                BenchmarkSample(
+                    sample_id=check_id,
+                    capability=spec.capability,
+                    source_dataset=f"{repo_id}[checks]",
+                    messages=messages,
+                    has_images=has_images,
+                    metadata={
+                        "task_id": task_id,
+                        "week": str(check.get("week", ctx["row"].get("week", ""))),
+                        "check_type": check_type,
+                        "deliverables": output_file,
+                        "source_file_count": str(len(files_needed)),
+                    },
+                )
+            )
+
+    if not samples:
+        for task_id in task_order:
+            if spec.limit is not None and len(samples) >= spec.limit:
+                break
+            ctx = task_context_by_id[task_id]
+            row = ctx["row"]
+            deliverables = ctx["deliverables"]
+            source_files = ctx["source_files"]
+            deliverables_block = "\n".join(f"- {name}" for name in deliverables)
+            sources_preview = "\n".join(f"- {path}" for path in source_files[:40])
+            if len(source_files) > 40:
+                sources_preview += f"\n- ... ({len(source_files) - 40} more source files)"
+
+            prompt = (
+                f"<scenario_overview>\n{ctx['scenario_overview']}\n</scenario_overview>\n\n"
+                f"<week_overview>\n{ctx['week_overview']}\n</week_overview>\n\n"
+                f"<task_description>\n{ctx['task_brief']}\n</task_description>\n\n"
+                f"<deliverables>\n{deliverables_block}\n</deliverables>\n\n"
+                f"<source_pool_index count=\"{len(source_files)}\">\n{sources_preview}\n</source_pool_index>\n\n"
+                "Draft the deliverable content and analytical plan for this task in detail, noting key assumptions "
+                "and confirmatory diligence questions."
+            )
+
+            messages, has_images = build_chat_messages(
+                prompt=prompt,
+                images=None,
+                system_prompt=sys_prompt,
+            )
+            samples.append(
+                BenchmarkSample(
+                    sample_id=task_id,
+                    capability=spec.capability,
+                    source_dataset=f"{repo_id}[tasks]",
+                    messages=messages,
+                    has_images=has_images,
+                    metadata={
+                        "week": str(row.get("week", "")),
+                        "deliverables": ", ".join(deliverables),
+                        "source_file_count": str(len(source_files)),
+                    },
+                )
+            )
 
     if not samples:
         raise RuntimeError(f"No tasks loaded from {repo_id}")

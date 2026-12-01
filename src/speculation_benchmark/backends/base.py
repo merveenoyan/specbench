@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from speculation_benchmark.config import GenerationConfig
+from speculation_benchmark.quant import LoadedModelQuantInfo
 
 
 @dataclass
@@ -36,7 +37,12 @@ class SpeculationStatus:
     effective_draft_n_max: int
     active_spec_types: list[str] = field(default_factory=list)
     auto_detected_spec_type: str | None = None
+    loaded_target_path: str | None = None
+    loaded_target_file: str | None = None
+    loaded_draft_path: str | None = None
     loaded_draft_file: str | None = None
+    target_quant_info: LoadedModelQuantInfo | None = None
+    draft_quant_info: LoadedModelQuantInfo | None = None
     mtp_context_created: bool = False
     detected_block_size: int | None = None
     error_messages: list[str] = field(default_factory=list)

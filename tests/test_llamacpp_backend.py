@@ -539,6 +539,295 @@ def test_speculation_activation_chain_clamping_and_silent_fallback() -> None:
     assert mismatch.effective_spec_type == "draft-simple"
 
 
+def _write_minimal_gguf(
+    path: Any,
+    *,
+    architecture: str = "qwen3",
+    file_type: int | None = 15,
+    tensors: list[tuple[str, tuple[int, ...], int]] | None = None,
+) -> None:
+    """Write a minimal spec-compliant GGUF file using `gguf.GGUFWriter`."""
+    import gguf
+    import numpy as np
+
+    writer = gguf.GGUFWriter(str(path), architecture)
+    if file_type is not None:
+        writer.add_file_type(gguf.LlamaFileType(file_type))
+
+    # Each entry is (name, dims_in_elements, ggml_type_id); block-aligned dims for quantized types.
+    tensor_list = tensors or [
+        ("blk.0.attn_norm.weight", (256,), int(gguf.GGMLQuantizationType.F32)),
+        ("blk.0.attn_q.weight", (2, 256), int(gguf.GGMLQuantizationType.Q4_K)),
+        ("output.weight", (2, 256), int(gguf.GGMLQuantizationType.Q6_K)),
+    ]
+    for name, dims, ggml_type_id in tensor_list:
+        qtype = gguf.GGMLQuantizationType(ggml_type_id)
+        block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
+        if qtype == gguf.GGMLQuantizationType.F32:
+            arr = np.zeros(dims, dtype=np.float32)
+            writer.add_tensor(name, arr)
+        else:
+            last_dim = dims[-1]
+            assert last_dim % block_size == 0, f"dim {last_dim} must be divisible by {block_size} for {qtype.name}"
+            byte_shape = (*dims[:-1], (last_dim // block_size) * type_size)
+            arr = np.zeros(byte_shape, dtype=np.uint8)
+            writer.add_tensor(name, arr, raw_dtype=qtype)
+
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+def test_inspect_gguf_and_normalize_ftype(tmp_path: Any) -> None:
+    from speculation_benchmark.quant import (
+        inspect_gguf_file,
+        normalize_llama_ftype_name,
+        quant_labels_compatible,
+    )
+
+    assert normalize_llama_ftype_name("Q4_K - Medium") == "Q4_K_M"
+    assert normalize_llama_ftype_name("(guessed) Q4_K - Medium") == "Q4_K_M"
+    assert normalize_llama_ftype_name("all F32") == "F32"
+    assert normalize_llama_ftype_name("BF16") == "BF16"
+    assert normalize_llama_ftype_name("MXFP4 MoE") == "MXFP4_MOE"
+    assert normalize_llama_ftype_name("IQ3_S mix - 3.66 bpw") == "IQ3_M"
+    assert normalize_llama_ftype_name("IQ4_XS - 4.25 bpw") == "IQ4_XS"
+    assert normalize_llama_ftype_name("NVFP4") == "NVFP4"
+    assert normalize_llama_ftype_name("F8_E4M3") == "F8_E4M3"
+    assert normalize_llama_ftype_name("unknown, may not work") is None
+
+    # Compatible dynamic / alias labels vs real mismatches.
+    assert quant_labels_compatible("Q4_K_XL", "Q4_K_M") is True
+    assert quant_labels_compatible("UD-Q4_K_XL", "Q4_K_M") is True
+    assert quant_labels_compatible("UD-Q8_K_XL", "Q8_0") is True
+    assert quant_labels_compatible("FP16", "F16") is True
+    assert quant_labels_compatible("FP8", "F8_E4M3") is True
+    assert quant_labels_compatible("MXFP4", "MXFP4_MOE") is True
+    assert quant_labels_compatible("Q4_K_M", "Q4_K") is True
+    assert quant_labels_compatible("Q4_K_S", "Q4_K_M") is False
+    assert quant_labels_compatible("Q4_K_XL", "Q8_0") is False
+    assert quant_labels_compatible("Q4_K_XL", "BF16") is False
+    assert quant_labels_compatible("BF16", "F16") is False
+
+    # 1) Standard Q4_K_M GGUF.
+    q4_path = tmp_path / "model-Q4_K_M.gguf"
+    _write_minimal_gguf(q4_path, file_type=15)
+    q4_info = inspect_gguf_file(q4_path)
+    assert q4_info is not None
+    assert q4_info.file_type_label == "Q4_K_M"
+    assert q4_info.inferred_quant == "Q4_K_M"
+    assert q4_info.is_quantized is True
+    assert q4_info.header_tensor_mismatch is False
+    assert q4_info.weight_tensor_types == {"Q4_K": 1, "Q6_K": 1}
+
+    # 2) Unquantized BF16 GGUF.
+    bf16_path = tmp_path / "model.gguf"
+    _write_minimal_gguf(
+        bf16_path,
+        file_type=32,
+        tensors=[("blk.0.attn_q.weight", (4, 64), 30)],
+    )
+    bf16_info = inspect_gguf_file(bf16_path)
+    assert bf16_info is not None
+    assert bf16_info.inferred_quant == "BF16"
+    assert bf16_info.is_quantized is False
+
+    # 3) Missing general.file_type falls back to dominant 2D+ tensor type.
+    no_ft_path = tmp_path / "no_ftype.gguf"
+    _write_minimal_gguf(
+        no_ft_path,
+        file_type=None,
+        tensors=[
+            ("blk.0.norm.weight", (64,), 0),
+            ("blk.0.attn_q.weight", (4, 64), 8),  # Q8_0
+        ],
+    )
+    no_ft_info = inspect_gguf_file(no_ft_path)
+    assert no_ft_info is not None
+    assert no_ft_info.file_type_label is None
+    assert no_ft_info.inferred_quant == "Q8_0"
+    assert no_ft_info.is_quantized is True
+
+    # 4) Corrupted header claiming BF16 while actual 2D weights are Q4_K.
+    bad_hdr_path = tmp_path / "corrupt.gguf"
+    _write_minimal_gguf(
+        bad_hdr_path,
+        file_type=32,  # claims BF16
+        tensors=[("blk.0.attn_q.weight", (2, 256), 12)],  # actually Q4_K
+    )
+    bad_info = inspect_gguf_file(bad_hdr_path)
+    assert bad_info is not None
+    assert bad_info.header_tensor_mismatch is True
+    assert bad_info.inferred_quant == "Q4_K"
+    assert bad_info.is_quantized is True
+
+    # 5) Bundled MTP target GGUF with BF16 MTP head inside Q4_K_M target.
+    mtp_path = tmp_path / "qwen-mtp-Q4_K_M.gguf"
+    _write_minimal_gguf(
+        mtp_path,
+        file_type=15,
+        tensors=[
+            ("blk.0.attn_q.weight", (2, 256), 12),      # Q4_K
+            ("blk.0.mtp.fc.weight", (4, 64), 30),       # BF16 MTP head
+        ],
+    )
+    mtp_info = inspect_gguf_file(mtp_path)
+    assert mtp_info is not None
+    assert mtp_info.inferred_quant == "Q4_K_M"
+    assert mtp_info.is_quantized is True
+    assert mtp_info.mtp_quant == "BF16"
+    assert mtp_info.mtp_is_quantized is False
+
+
+def test_verify_loaded_quantizations_props_gguf_and_logs(tmp_path: Any) -> None:
+    from speculation_benchmark.backends.llamacpp import (
+        parse_loaded_draft_path,
+        parse_loaded_target_path,
+        parse_loader_file_types,
+        verify_loaded_quantizations,
+    )
+
+    target_gguf = tmp_path / "org_repo_Target-Dynamic-Q4_K_XL.gguf"
+    draft_gguf = tmp_path / "dflash-Draft-Misnamed-Q8_0.gguf"
+    _write_minimal_gguf(target_gguf, file_type=15)  # Q4_K_M
+    _write_minimal_gguf(draft_gguf, file_type=15)   # actually Q4_K_M despite Q8_0 in filename
+
+    logs = [
+        f"llama_model_loader: loaded meta data with 32 key-value pairs and 500 tensors from {target_gguf} (version GGUF V3)",
+        "llama_model_loader: file type   = Q4_K - Medium",
+        f"common_speculative_init_result: loading draft model '{draft_gguf}'",
+        f"llama_model_loader: loaded meta data with 20 key-value pairs and 58 tensors from {draft_gguf} (version GGUF V3)",
+        "llama_model_loader: file type   = Q4_K - Medium",
+        "srv load_model: loaded multimodal model, '/cache/mmproj-model-F16.gguf'",
+    ]
+    assert parse_loaded_target_path(logs) == str(target_gguf)
+    assert parse_loaded_draft_path(logs, spec_type="draft-dflash") == str(draft_gguf)
+    assert parse_loader_file_types(logs) == ("Q4_K_M", "Q4_K_M")
+
+    t_info, d_info = verify_loaded_quantizations(
+        target_path=str(target_gguf),
+        props_ftype_raw="Q4_K - Medium",
+        props_source="props",
+        target_loader_ftype="Q4_K_M",
+        draft_path=str(draft_gguf),
+        draft_loader_ftype="Q4_K_M",
+        draft_n_max=4,
+        requested_spec_type="draft-dflash",
+        model_repo_base="org/repo",
+    )
+    assert t_info is not None
+    assert t_info.file_name == "Target-Dynamic-Q4_K_XL.gguf"
+    assert t_info.verified_quant == "Q4_K_M"
+    assert t_info.verified_is_quantized is True
+    assert t_info.source == "props+gguf"
+
+    assert d_info is not None
+    assert d_info.file_name == "dflash-Draft-Misnamed-Q8_0.gguf"
+    assert d_info.verified_quant == "Q4_K_M"
+    assert d_info.verified_is_quantized is True
+    assert d_info.source == "gguf+loader_log"
+
+    # Bundled in-file MTP inspects target GGUF MTP tensors directly.
+    mtp_target = tmp_path / "MTPModel-Q4_K_M.gguf"
+    _write_minimal_gguf(
+        mtp_target,
+        file_type=15,
+        tensors=[
+            ("blk.0.attn_q.weight", (2, 256), 12),
+            ("blk.0.mtp.proj.weight", (4, 64), 30),  # BF16 MTP head
+        ],
+    )
+    t_mtp, d_mtp = verify_loaded_quantizations(
+        target_path=str(mtp_target),
+        props_ftype_raw="Q4_K - Medium",
+        props_source="props",
+        draft_n_max=4,
+        requested_spec_type="draft-mtp",
+        mtp_context_created=True,
+    )
+    assert t_mtp is not None and t_mtp.verified_quant == "Q4_K_M"
+    assert d_mtp is not None and d_mtp.verified_quant == "BF16"
+    assert d_mtp.verified_is_quantized is False
+    assert d_mtp.source == "target_gguf_mtp"
+
+
+def test_backend_probes_props_and_models_fallback(tmp_path: Any) -> None:
+    import httpx
+
+    target_gguf = tmp_path / "LoadedModel-BF16.gguf"
+    _write_minimal_gguf(
+        target_gguf,
+        file_type=32,
+        tensors=[("blk.0.attn_q.weight", (4, 64), 30)],
+    )
+
+    mode = {"props_enabled": True}
+
+    class PropsHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/props" and mode["props_enabled"]:
+                payload = {
+                    "model_path": str(target_gguf),
+                    "model_ftype": "BF16",
+                }
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if self.path == "/v1/models":
+                payload = {
+                    "object": "list",
+                    "data": [{"id": "m", "meta": {"ftype": mode["models_ftype"]}}],
+                }
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    mode["models_ftype"] = 15  # llama_ftype enum int for MOSTLY_Q4_K_M
+
+    port = pick_free_port("127.0.0.1")
+    httpd = HTTPServer(("127.0.0.1", port), PropsHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        from speculation_benchmark.quant import normalize_llama_ftype_name
+
+        backend = LlamaCppServerBackend(
+            model=ModelSpec(model_repo="org/model"),
+            server=ServerConfig(host="127.0.0.1", port=port),
+        )
+        backend._port = port
+        backend._client = httpx.Client(timeout=5.0)
+        assert backend._probe_server_model_props() == (str(target_gguf), "BF16", "props")
+
+        mode["props_enabled"] = False
+        path, ftype_raw, src = backend._probe_server_model_props()
+        assert (path, ftype_raw, src) == (None, 15, "models_api")
+        assert normalize_llama_ftype_name(ftype_raw) == "Q4_K_M"
+
+        mode["models_ftype"] = 0  # ALL_F32 (falsy int must not be dropped)
+        path, ftype_raw, src = backend._probe_server_model_props()
+        assert (path, ftype_raw, src) == (None, 0, "models_api")
+        assert normalize_llama_ftype_name(ftype_raw) == "F32"
+        backend.stop()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 
 
 

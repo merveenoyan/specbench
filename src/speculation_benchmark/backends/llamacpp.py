@@ -25,8 +25,15 @@ from speculation_benchmark.config import (
     GenerationConfig,
     ModelSpec,
     ServerConfig,
+    is_quantized_label,
     select_hf_sidecar_file,
     sidecar_prefixes_for_spec_type,
+)
+from speculation_benchmark.quant import (
+    LoadedModelQuantInfo,
+    inspect_gguf_file,
+    normalize_llama_ftype_name,
+    quant_labels_compatible,
 )
 
 
@@ -165,6 +172,22 @@ _LOADING_DRAFT_RE = re.compile(
     r"load(?:ing|ed)\s+draft\s+model\s*,?\s*['\"]([^'\"]+\.gguf)['\"]",
     re.IGNORECASE,
 )
+_MTP_TARGET_PATH_RE = re.compile(
+    r"creating\s+MTP\s+draft\s+context\s+against\s+the\s+target\s+model\s+['\"]([^'\"]+\.gguf)['\"]",
+    re.IGNORECASE,
+)
+_LOADER_META_FROM_RE = re.compile(
+    r"llama_model_loader:\s*loaded\s+meta\s+data.*?from\s+['\"]?([^\s'\"]+\.gguf)['\"]?",
+    re.IGNORECASE,
+)
+_LOADER_FILE_TYPE_RE = re.compile(
+    r"llama_model_loader:\s*file\s+type\s*=\s*(.+)$",
+    re.IGNORECASE,
+)
+_MMPROJ_LOG_RE = re.compile(
+    r"(?:clip_model_loader|mtmd|multimodal\s+model|mmproj)",
+    re.IGNORECASE,
+)
 _CACHED_GGUF_RE = re.compile(
     r"(?:using cached file[^:]*:|downloading\s+(?:https?://\S+\s+to\s+)?)\s*['\"]?([^\s'\"]+\.gguf)['\"]?",
     re.IGNORECASE,
@@ -189,6 +212,9 @@ _SPEC_LOG_KEYWORDS: tuple[str, ...] = (
     "ngram",
     ".gguf",
     "load_model",
+    "loading model",
+    "llama_model_loader",
+    "file type",
     "cached file",
     "downloading",
     "truncat",
@@ -346,9 +372,15 @@ def _normalize_gguf_filename(
     spec_type: str | None = None,
     *,
     prefixes_override: tuple[str, ...] | None = None,
+    repo_id: str | None = None,
 ) -> str:
     """Return clean GGUF filename, stripping llama.cpp's flattened `org_repo_` cache prefix when present."""
     name = Path(path_str.strip().strip("'\"")).name
+    if repo_id:
+        base_repo = repo_id.rsplit(":", 1)[0] if ":" in repo_id else repo_id
+        flat_prefix = f"{base_repo.replace('/', '_')}_"
+        if name.lower().startswith(flat_prefix.lower()):
+            name = name[len(flat_prefix) :]
     prefixes = prefixes_override if prefixes_override is not None else sidecar_prefixes_for_spec_type(spec_type)
     lower = name.lower()
     for prefix in prefixes:
@@ -360,6 +392,27 @@ def _normalize_gguf_filename(
     return name
 
 
+def parse_loaded_draft_path(
+    log_lines: Iterable[str],
+    spec_type: str | None = None,
+) -> str | None:
+    """Inspect llama.cpp startup logs for the full path to the draft/sidecar GGUF actually loaded."""
+    prefixes = sidecar_prefixes_for_spec_type(spec_type)
+    fallback: str | None = None
+    for line in log_lines:
+        direct = _LOADING_DRAFT_RE.search(line)
+        if direct:
+            return direct.group(1).strip().strip("'\"")
+        if prefixes and fallback is None:
+            cached = _CACHED_GGUF_RE.search(line)
+            if cached:
+                raw_path = cached.group(1).strip().strip("'\"")
+                candidate = _normalize_gguf_filename(raw_path, spec_type)
+                if candidate.lower().startswith(prefixes):
+                    fallback = raw_path
+    return fallback
+
+
 def parse_loaded_draft_file(
     log_lines: Iterable[str],
     spec_type: str | None = None,
@@ -369,19 +422,249 @@ def parse_loaded_draft_file(
     Prefers explicit `loading draft model '<path>'` lines, with a fallback to cached/downloaded
     sidecar GGUF paths matching `--spec-type` prefixes (`dflash-`, `mtp-`, `eagle3-`, `dspark-`, ...).
     """
-    prefixes = sidecar_prefixes_for_spec_type(spec_type)
-    fallback: str | None = None
+    raw_path = parse_loaded_draft_path(log_lines, spec_type=spec_type)
+    if not raw_path:
+        return None
+    return _normalize_gguf_filename(raw_path, spec_type)
+
+
+def _is_non_target_gguf_name(path_str: str) -> bool:
+    name = _normalize_gguf_filename(path_str, prefixes_override=_ALL_SIDECAR_PREFIXES).lower()
+    if "mmproj" in name:
+        return True
+    return name.startswith(_ALL_SIDECAR_PREFIXES)
+
+
+def parse_loaded_target_path(log_lines: Iterable[str]) -> str | None:
+    """Extract the loaded target GGUF path from startup logs (fallback when `/props` is unavailable)."""
+    fallback_cached: str | None = None
+    in_draft = False
     for line in log_lines:
-        direct = _LOADING_DRAFT_RE.search(line)
-        if direct:
-            return _normalize_gguf_filename(direct.group(1), spec_type)
-        if prefixes and fallback is None:
+        if _LOADING_DRAFT_RE.search(line):
+            in_draft = True
+            continue
+        mtp_match = _MTP_TARGET_PATH_RE.search(line)
+        if mtp_match:
+            return mtp_match.group(1).strip().strip("'\"")
+        if not in_draft and not _MMPROJ_LOG_RE.search(line):
+            meta_match = _LOADER_META_FROM_RE.search(line)
+            if meta_match:
+                candidate = meta_match.group(1).strip().strip("'\"")
+                if not _is_non_target_gguf_name(candidate):
+                    return candidate
+        if fallback_cached is None and not _MMPROJ_LOG_RE.search(line):
             cached = _CACHED_GGUF_RE.search(line)
             if cached:
-                candidate = _normalize_gguf_filename(cached.group(1), spec_type)
-                if candidate.lower().startswith(prefixes):
-                    fallback = candidate
-    return fallback
+                candidate = cached.group(1).strip().strip("'\"")
+                if not _is_non_target_gguf_name(candidate):
+                    fallback_cached = candidate
+    return fallback_cached
+
+
+def parse_loader_file_types(log_lines: Iterable[str]) -> tuple[str | None, str | None]:
+    """Parse `(target_ftype, draft_ftype)` from `llama_model_loader: file type = ...` log lines."""
+    target_ftype: str | None = None
+    draft_ftype: str | None = None
+    section = "target"
+    for line in log_lines:
+        if _LOADING_DRAFT_RE.search(line):
+            section = "draft"
+            continue
+        if _MMPROJ_LOG_RE.search(line) and "llama_model_loader" not in line.lower():
+            section = "mmproj"
+            continue
+        meta_match = _LOADER_META_FROM_RE.search(line)
+        if meta_match:
+            loaded_path = meta_match.group(1).strip().strip("'\"")
+            if "mmproj" in Path(loaded_path).name.lower():
+                section = "mmproj"
+            elif _is_non_target_gguf_name(loaded_path):
+                section = "draft"
+            elif section != "draft":
+                section = "target"
+            continue
+        ft_match = _LOADER_FILE_TYPE_RE.search(line)
+        if ft_match:
+            normalized = normalize_llama_ftype_name(ft_match.group(1))
+            if not normalized:
+                continue
+            if section == "draft":
+                draft_ftype = normalized
+            elif section == "target" and target_ftype is None:
+                target_ftype = normalized
+    return target_ftype, draft_ftype
+
+
+def verify_loaded_quantizations(
+    *,
+    target_path: str | None = None,
+    props_ftype_raw: str | int | None = None,
+    props_source: str | None = None,
+    target_loader_ftype: str | None = None,
+    draft_path: str | None = None,
+    draft_loader_ftype: str | None = None,
+    draft_n_max: int = 0,
+    requested_spec_type: str = "none",
+    mtp_context_created: bool = False,
+    model_repo_base: str | None = None,
+    speculator_repo_base: str | None = None,
+) -> tuple[LoadedModelQuantInfo | None, LoadedModelQuantInfo | None]:
+    """Verify actual loaded target and drafter quantizations from `/props`, GGUF headers, and logs."""
+    props_ftype = normalize_llama_ftype_name(props_ftype_raw)
+    target_gguf = inspect_gguf_file(target_path) if target_path else None
+
+    target_info: LoadedModelQuantInfo | None = None
+    target_sources: list[str] = []
+    target_warnings: list[str] = []
+
+    if props_ftype:
+        target_sources.append(props_source or "props")
+    if target_gguf is not None and target_gguf.inferred_quant:
+        target_sources.append("gguf")
+    if target_loader_ftype and "loader_log" not in target_sources:
+        if not target_sources or target_sources == ["gguf"]:
+            target_sources.append("loader_log")
+
+    if target_gguf is not None and target_gguf.header_tensor_mismatch:
+        target_warnings.append(
+            f"Target GGUF header general.file_type={target_gguf.file_type_label!r} "
+            f"disagrees with actual weight tensors ({target_gguf.dominant_weight_type}); "
+            f"using weight tensor type {target_gguf.dominant_weight_type!r}."
+        )
+    if (
+        props_ftype
+        and target_gguf is not None
+        and target_gguf.inferred_quant
+        and not quant_labels_compatible(props_ftype, target_gguf.inferred_quant)
+    ):
+        target_warnings.append(
+            f"Target runtime /props ftype {props_ftype!r} disagrees with GGUF file "
+            f"{target_gguf.inferred_quant!r}."
+        )
+
+    if target_gguf is not None and target_gguf.header_tensor_mismatch:
+        target_verified_quant = target_gguf.inferred_quant
+    else:
+        target_verified_quant = (
+            (target_gguf.file_type_label if target_gguf is not None else None)
+            or props_ftype
+            or (target_gguf.inferred_quant if target_gguf is not None else None)
+            or target_loader_ftype
+        )
+
+    target_verified_is_q = (
+        target_gguf.is_quantized
+        if target_gguf is not None and target_gguf.is_quantized is not None
+        else is_quantized_label(target_verified_quant)
+    )
+    target_file_name = (
+        _normalize_gguf_filename(target_path, repo_id=model_repo_base)
+        if target_path
+        else None
+    )
+
+    if target_path or target_verified_quant:
+        target_info = LoadedModelQuantInfo(
+            file_path=target_path,
+            file_name=target_file_name,
+            verified_quant=target_verified_quant,
+            verified_is_quantized=target_verified_is_q,
+            source="+".join(target_sources) if target_sources else None,
+            gguf_file_type=target_gguf.file_type_label if target_gguf is not None else None,
+            props_ftype=props_ftype,
+            tensor_types=dict(target_gguf.weight_tensor_types) if target_gguf is not None else {},
+            mtp_tensor_types=dict(target_gguf.mtp_tensor_types) if target_gguf is not None else {},
+            warnings=target_warnings,
+        )
+
+    draft_info: LoadedModelQuantInfo | None = None
+    if draft_n_max > 0:
+        spec_types = [t.strip().lower() for t in requested_spec_type.split(",") if t.strip()]
+        has_draft_type = any(t.startswith("draft-") for t in spec_types)
+        if draft_path or draft_loader_ftype:
+            draft_gguf = inspect_gguf_file(draft_path) if draft_path else None
+            draft_sources: list[str] = []
+            draft_warnings: list[str] = []
+            if draft_gguf is not None and draft_gguf.inferred_quant:
+                draft_sources.append("gguf")
+            if draft_loader_ftype:
+                draft_sources.append("loader_log")
+
+            if draft_gguf is not None and draft_gguf.header_tensor_mismatch:
+                draft_warnings.append(
+                    f"Drafter GGUF header general.file_type={draft_gguf.file_type_label!r} "
+                    f"disagrees with actual weight tensors ({draft_gguf.dominant_weight_type}); "
+                    f"using weight tensor type {draft_gguf.dominant_weight_type!r}."
+                )
+            if (
+                draft_loader_ftype
+                and draft_gguf is not None
+                and draft_gguf.inferred_quant
+                and not quant_labels_compatible(draft_loader_ftype, draft_gguf.inferred_quant)
+            ):
+                draft_warnings.append(
+                    f"Drafter loader log ftype {draft_loader_ftype!r} disagrees with GGUF file "
+                    f"{draft_gguf.inferred_quant!r}."
+                )
+
+            if draft_gguf is not None and draft_gguf.header_tensor_mismatch:
+                draft_verified_quant = draft_gguf.inferred_quant
+            else:
+                draft_verified_quant = (
+                    (draft_gguf.file_type_label if draft_gguf is not None else None)
+                    or draft_loader_ftype
+                    or (draft_gguf.inferred_quant if draft_gguf is not None else None)
+                )
+            draft_verified_is_q = (
+                draft_gguf.is_quantized
+                if draft_gguf is not None and draft_gguf.is_quantized is not None
+                else is_quantized_label(draft_verified_quant)
+            )
+            draft_file_name = (
+                _normalize_gguf_filename(
+                    draft_path,
+                    requested_spec_type,
+                    repo_id=speculator_repo_base or model_repo_base,
+                )
+                if draft_path
+                else None
+            )
+            draft_info = LoadedModelQuantInfo(
+                file_path=draft_path,
+                file_name=draft_file_name,
+                verified_quant=draft_verified_quant,
+                verified_is_quantized=draft_verified_is_q,
+                source="+".join(draft_sources) if draft_sources else None,
+                gguf_file_type=draft_gguf.file_type_label if draft_gguf is not None else None,
+                tensor_types=dict(draft_gguf.weight_tensor_types) if draft_gguf is not None else {},
+                warnings=draft_warnings,
+            )
+        elif mtp_context_created or (has_draft_type and "draft-mtp" in spec_types):
+            # In-file bundled MTP runs against the target model GGUF; inspect MTP tensors if present.
+            if target_gguf is not None and target_gguf.mtp_quant:
+                draft_info = LoadedModelQuantInfo(
+                    file_path=target_path,
+                    file_name=target_file_name,
+                    verified_quant=target_gguf.mtp_quant,
+                    verified_is_quantized=target_gguf.mtp_is_quantized,
+                    source="target_gguf_mtp",
+                    gguf_file_type=target_gguf.file_type_label,
+                    tensor_types=dict(target_gguf.mtp_tensor_types),
+                    mtp_tensor_types=dict(target_gguf.mtp_tensor_types),
+                )
+            elif target_info is not None and target_info.verified_quant:
+                draft_info = LoadedModelQuantInfo(
+                    file_path=target_info.file_path,
+                    file_name=target_info.file_name,
+                    verified_quant=target_info.verified_quant,
+                    verified_is_quantized=target_info.verified_is_quantized,
+                    source=f"target_{target_info.source}" if target_info.source else "target_runtime",
+                    gguf_file_type=target_info.gguf_file_type,
+                    props_ftype=target_info.props_ftype,
+                    tensor_types=dict(target_info.tensor_types),
+                )
+
+    return target_info, draft_info
 
 
 def _list_local_hf_cache_files(repo_id: str) -> list[str]:
@@ -521,24 +804,38 @@ def parse_speculation_logs(
             if msg and msg not in error_messages:
                 error_messages.append(msg)
 
+    loaded_target_path = parse_loaded_target_path(lines)
+    loaded_target_file = _normalize_gguf_filename(loaded_target_path) if loaded_target_path else None
+    loaded_draft_path: str | None = None
+
     if requested_draft_n_max == 0:
         # For baseline isolation checks, look for explicit draft-model loading or any sidecar GGUF download.
-        loaded_draft_file = parse_loaded_draft_file(lines, spec_type=None)
+        loaded_draft_path = parse_loaded_draft_path(lines, spec_type=None)
+        loaded_draft_file = (
+            _normalize_gguf_filename(loaded_draft_path) if loaded_draft_path else None
+        )
         if loaded_draft_file is None:
             for line in lines:
                 cached = _CACHED_GGUF_RE.search(line)
                 if cached:
+                    raw_path = cached.group(1).strip().strip("'\"")
                     candidate = _normalize_gguf_filename(
-                        cached.group(1),
+                        raw_path,
                         prefixes_override=_ALL_SIDECAR_PREFIXES,
                     )
                     if candidate.lower().startswith(_ALL_SIDECAR_PREFIXES):
+                        loaded_draft_path = raw_path
                         loaded_draft_file = candidate
                         break
         effective_n = 0
         block_size = None
     else:
-        loaded_draft_file = parse_loaded_draft_file(lines, spec_type=requested_spec_type)
+        loaded_draft_path = parse_loaded_draft_path(lines, spec_type=requested_spec_type)
+        loaded_draft_file = (
+            _normalize_gguf_filename(loaded_draft_path, requested_spec_type)
+            if loaded_draft_path
+            else None
+        )
         effective_n, block_size = parse_effective_draft_n_max(lines, requested_draft_n_max)
 
     warnings: list[str] = []
@@ -619,6 +916,9 @@ def parse_speculation_logs(
         effective_draft_n_max=effective_n,
         active_spec_types=active_spec_types,
         auto_detected_spec_type=auto_detected_spec_type,
+        loaded_target_path=loaded_target_path,
+        loaded_target_file=loaded_target_file,
+        loaded_draft_path=loaded_draft_path,
         loaded_draft_file=loaded_draft_file,
         mtp_context_created=mtp_context_created,
         detected_block_size=block_size,
@@ -824,8 +1124,11 @@ class LlamaCppServerBackend:
         self._requested_draft_n_max: int | None = None
         self._effective_draft_n_max: int | None = None
         self._detected_block_size: int | None = None
+        self._detected_target_file: str | None = None
         self._detected_speculator_file: str | None = None
         self._detected_speculator_file_exact: bool = False
+        self._target_quant_info: LoadedModelQuantInfo | None = None
+        self._draft_quant_info: LoadedModelQuantInfo | None = None
         self._speculation_status: SpeculationStatus | None = None
         self._llama_version = detect_llama_version(server.llama_cmd)
 
@@ -841,8 +1144,17 @@ class LlamaCppServerBackend:
     def effective_draft_n_max(self) -> int | None:
         return self._effective_draft_n_max
 
+    def detected_target_file(self) -> str | None:
+        return self._detected_target_file
+
     def detected_speculator_file(self) -> str | None:
         return self._detected_speculator_file
+
+    def target_quant_info(self) -> LoadedModelQuantInfo | None:
+        return self._target_quant_info
+
+    def draft_quant_info(self) -> LoadedModelQuantInfo | None:
+        return self._draft_quant_info
 
     def speculation_status(self) -> SpeculationStatus | None:
         return self._speculation_status
@@ -856,14 +1168,72 @@ class LlamaCppServerBackend:
         if self._gpu_memory_peak_mib is None or current > self._gpu_memory_peak_mib:
             self._gpu_memory_peak_mib = current
 
+    def _probe_server_model_props(self) -> tuple[str | None, str | int | None, str | None]:
+        """Query `GET /props` (with fallback to `GET /v1/models`) for loaded target path and ftype."""
+        if self._client is None or self._port is None:
+            return None, None, None
+        model_path: str | None = None
+        model_ftype: str | int | None = None
+        ftype_source: str | None = None
+        try:
+            resp = self._client.get(f"{self.base_url}/props", timeout=5.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    raw_path = data.get("model_path")
+                    if isinstance(raw_path, str):
+                        stripped = raw_path.strip()
+                        if stripped and stripped.lower() != "none":
+                            model_path = stripped
+                    raw_ftype = data.get("model_ftype")
+                    if isinstance(raw_ftype, int) and not isinstance(raw_ftype, bool):
+                        model_ftype = raw_ftype
+                        ftype_source = "props"
+                    elif isinstance(raw_ftype, str) and raw_ftype.strip():
+                        model_ftype = raw_ftype.strip()
+                        ftype_source = "props"
+        except Exception:
+            pass
+
+        if model_ftype is None:
+            try:
+                resp = self._client.get(f"{self.base_url}/v1/models", timeout=5.0)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        entries = data.get("data")
+                        if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+                            meta = entries[0].get("meta")
+                            if isinstance(meta, dict):
+                                raw_ftype = meta.get("ftype")
+                                if isinstance(raw_ftype, int) and not isinstance(raw_ftype, bool):
+                                    model_ftype = raw_ftype
+                                    ftype_source = "models_api"
+                                elif isinstance(raw_ftype, str) and raw_ftype.strip():
+                                    model_ftype = raw_ftype.strip()
+                                    ftype_source = "models_api"
+            except Exception:
+                pass
+
+        return model_path, model_ftype, ftype_source
+
     def runtime_metadata(self) -> dict[str, Any]:
         status = self._speculation_status
+        t_info = self._target_quant_info
+        d_info = self._draft_quant_info
         return {
             "backend": "llama.cpp",
             "llama_version": self._llama_version,
             "llama_cmd": self._last_cmd,
             "cache_prompt": self.server.cache_prompt,
+            "detected_target_file": self._detected_target_file,
             "detected_speculator_file": self._detected_speculator_file,
+            "target_quant_verified": t_info.verified_quant if t_info else None,
+            "target_quant_source": t_info.source if t_info else None,
+            "target_tensor_types": dict(t_info.tensor_types) if t_info else {},
+            "draft_quant_verified": d_info.verified_quant if d_info else None,
+            "draft_quant_source": d_info.source if d_info else None,
+            "draft_tensor_types": dict(d_info.tensor_types) if d_info else {},
             "active_spec_types": list(status.active_spec_types) if status else [],
             "silent_fallback": status.silent_fallback if status else False,
             "speculation_warnings": list(status.warnings) if status else [],
@@ -929,8 +1299,11 @@ class LlamaCppServerBackend:
         self._requested_draft_n_max = draft_n_max
         self._effective_draft_n_max = draft_n_max
         self._detected_block_size = None
+        self._detected_target_file = None
         self._detected_speculator_file = None
         self._detected_speculator_file_exact = False
+        self._target_quant_info = None
+        self._draft_quant_info = None
         self._speculation_status = None
 
         env = os.environ.copy()
@@ -992,6 +1365,48 @@ class LlamaCppServerBackend:
         else:
             if status.loaded_draft_file and not self._detected_speculator_file_exact:
                 self._detected_speculator_file = status.loaded_draft_file
+
+        # Verify actual loaded target & drafter quantizations via /props, GGUF headers, and loader logs.
+        props_model_path, props_ftype_raw, props_source = self._probe_server_model_props()
+        target_loader_ftype, draft_loader_ftype = parse_loader_file_types(combined_lines)
+        effective_target_path = props_model_path or status.loaded_target_path
+        spec_repo_base = (
+            self.model.speculator_repo.rsplit(":", 1)[0]
+            if self.model.speculator_repo and ":" in self.model.speculator_repo
+            else self.model.speculator_repo
+        )
+        target_q_info, draft_q_info = verify_loaded_quantizations(
+            target_path=effective_target_path,
+            props_ftype_raw=props_ftype_raw,
+            props_source=props_source,
+            target_loader_ftype=target_loader_ftype,
+            draft_path=status.loaded_draft_path,
+            draft_loader_ftype=draft_loader_ftype,
+            draft_n_max=draft_n_max,
+            requested_spec_type=requested_spec_type,
+            mtp_context_created=status.mtp_context_created,
+            model_repo_base=self.model.model_repo_base,
+            speculator_repo_base=spec_repo_base,
+        )
+        self._target_quant_info = target_q_info
+        self._draft_quant_info = draft_q_info
+        status.target_quant_info = target_q_info
+        status.draft_quant_info = draft_q_info
+        if target_q_info is not None:
+            if target_q_info.file_path:
+                status.loaded_target_path = target_q_info.file_path
+            if target_q_info.file_name:
+                status.loaded_target_file = target_q_info.file_name
+                self._detected_target_file = target_q_info.file_name
+            for warn in target_q_info.warnings:
+                if warn not in status.warnings:
+                    status.warnings.append(warn)
+        if draft_q_info is not None:
+            if draft_q_info.file_name and not self._detected_speculator_file_exact and status.loaded_draft_path:
+                self._detected_speculator_file = draft_q_info.file_name
+            for warn in draft_q_info.warnings:
+                if warn not in status.warnings:
+                    status.warnings.append(warn)
 
         self._sample_gpu_memory()
 

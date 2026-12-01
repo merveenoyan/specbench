@@ -16,7 +16,8 @@ _GGUF_QUANT_RE = re.compile(
     r"(?:^|[._-])("
     r"(?:UD-)?(?:IQ[1-4]_[A-Z0-9]+|Q[1-8]_[A-Z0-9]+(?:_[A-Z0-9]+)?|TQ[12]_[0-9]+)"
     r"|MXFP4(?:_[A-Z0-9]+)?"
-    r"|FP8(?:_[A-Z0-9]+)?"
+    r"|NVFP4(?:_[A-Z0-9]+)?"
+    r"|FP8(?:_[A-Z0-9]+)?|F8_E4M3"
     r"|BF16|FP16|F16|FP32|F32"
     r")(?:[._-]|$)",
     re.IGNORECASE,
@@ -233,6 +234,16 @@ class ModelSpec(BaseModel):
     @property
     def is_quantized(self) -> bool | None:
         return is_quantized_label(self.resolved_model_quant)
+
+    @property
+    def has_draft_speculator(self) -> bool:
+        """Return True when resolved_spec_type includes a draft-model speculator (not pure n-gram)."""
+        spec_types = [t.strip() for t in self.resolved_spec_type.split(",") if t.strip()]
+        return not spec_types or any(t.startswith("draft-") for t in spec_types)
+
+    def resolve_model_file(self, detected_file: str | None = None) -> str:
+        """Return explicit `model_file` or a runtime-detected loaded target GGUF filename."""
+        return self.model_file or detected_file or ""
 
     def resolve_speculator_file(self, detected_file: str | None = None) -> str:
         """Return explicit `speculator_file` or an auto-detected sidecar/draft filename."""
