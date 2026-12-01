@@ -561,17 +561,43 @@ def _draw_acceptance_panel(
         )
 
 
+def _row_mean_tps(row: dict[str, Any]) -> float | None:
+    val = row.get("mean_tps")
+    if val is None:
+        val = row.get("avg_predicted_per_second")
+    return float(val) if isinstance(val, (int, float)) else None
+
+
+def _row_pooled_tps(row: dict[str, Any]) -> float | None:
+    val = row.get("pooled_tps")
+    return float(val) if isinstance(val, (int, float)) else None
+
+
+def _row_primary_speedup(row: dict[str, Any]) -> float | None:
+    val = row.get("pooled_speedup_vs_baseline")
+    if val is None:
+        val = row.get("speedup_vs_baseline")
+    return float(val) if isinstance(val, (int, float)) else None
+
+
 def _draw_throughput_panel(
     ax: Axes,
     series_map: dict[str, list[dict[str, Any]]],
     theme: Theme,
     color_map: dict[str, str],
 ) -> None:
+    from matplotlib.lines import Line2D
+
     _style_card_axes(ax, theme)
     all_x: list[int] = []
     max_y = 0.0
     n_series = len(series_map)
     dense = n_series >= 3
+    has_pooled = any(
+        _row_pooled_tps(r) is not None
+        for srows in series_map.values()
+        for r in srows
+    )
 
     drawn_baselines: set[float] = set()
     baseline_labels: list[tuple[float, str, str]] = []
@@ -579,18 +605,26 @@ def _draw_throughput_panel(
     end_labels: list[tuple[int, float, str, str]] = []
 
     for label, srows in series_map.items():
-        pts = [r for r in srows if r.get("avg_predicted_per_second") is not None]
+        pts = [r for r in srows if _row_pooled_tps(r) is not None or _row_mean_tps(r) is not None]
         if not pts:
             continue
         xs = [int(r["draft_n_max"]) for r in pts]
-        ys = [float(r["avg_predicted_per_second"]) for r in pts]
-        speedups = [r.get("speedup_vs_baseline") for r in pts]
+        mean_ys = [_row_mean_tps(r) for r in pts]
+        pooled_ys = [_row_pooled_tps(r) for r in pts]
+        primary_ys = [
+            (p if p is not None else m)
+            for p, m in zip(pooled_ys, mean_ys)
+        ]
+        speedups = [_row_primary_speedup(r) for r in pts]
+
         all_x.extend(xs)
-        max_y = max(max_y, max(ys))
+        for v in (*mean_ys, *pooled_ys):
+            if v is not None:
+                max_y = max(max_y, v)
         color = color_map[label]
 
-        for x, y in zip(xs, ys):
-            if x == 0:
+        for x, y in zip(xs, primary_ys):
+            if x == 0 and y is not None:
                 rounded = round(y, 1)
                 if rounded not in drawn_baselines:
                     drawn_baselines.add(rounded)
@@ -604,41 +638,142 @@ def _draw_throughput_panel(
                     )
                     baseline_labels.append((y, f"{y:.1f} base", theme.text_muted))
 
-        ax.plot(
-            xs,
-            ys,
-            color=color,
-            linewidth=2.5,
-            marker="o",
-            markersize=6.8,
-            markerfacecolor=color,
-            markeredgecolor=theme.card_bg,
-            markeredgewidth=1.8,
-            label=label,
-            zorder=3,
-        )
+        if has_pooled:
+            pooled_pairs = [(x, y) for x, y in zip(xs, pooled_ys) if y is not None]
+            mean_pairs = [(x, y) for x, y in zip(xs, mean_ys) if y is not None]
+            both_pairs = [
+                (x, p, m)
+                for x, p, m in zip(xs, pooled_ys, mean_ys)
+                if p is not None and m is not None
+            ]
+            if both_pairs and n_series <= 3:
+                ax.fill_between(
+                    [t[0] for t in both_pairs],
+                    [t[1] for t in both_pairs],
+                    [t[2] for t in both_pairs],
+                    color=color,
+                    alpha=0.10,
+                    zorder=1,
+                )
+            if mean_pairs:
+                ax.plot(
+                    [t[0] for t in mean_pairs],
+                    [t[1] for t in mean_pairs],
+                    color=color,
+                    linestyle="--",
+                    dashes=(4, 2.5),
+                    linewidth=1.85,
+                    alpha=0.80,
+                    marker="s",
+                    markersize=4.8,
+                    markerfacecolor=theme.card_bg,
+                    markeredgecolor=color,
+                    markeredgewidth=1.5,
+                    zorder=3,
+                )
+            if pooled_pairs:
+                ax.plot(
+                    [t[0] for t in pooled_pairs],
+                    [t[1] for t in pooled_pairs],
+                    color=color,
+                    linestyle="-",
+                    linewidth=2.5,
+                    marker="o",
+                    markersize=6.6,
+                    markerfacecolor=color,
+                    markeredgecolor=theme.card_bg,
+                    markeredgewidth=1.8,
+                    label=label,
+                    zorder=4,
+                )
+        else:
+            valid_mean = [(x, y) for x, y in zip(xs, mean_ys) if y is not None]
+            ax.plot(
+                [t[0] for t in valid_mean],
+                [t[1] for t in valid_mean],
+                color=color,
+                linewidth=2.5,
+                marker="o",
+                markersize=6.8,
+                markerfacecolor=color,
+                markeredgecolor=theme.card_bg,
+                markeredgewidth=1.8,
+                label=label,
+                zorder=3,
+            )
+
+        def _fmt_tps_label(p_val: float | None, m_val: float | None, spd_val: float | None) -> str:
+            spd_txt = f" ({spd_val:.2f}×)" if isinstance(spd_val, (int, float)) else ""
+            if p_val is not None and m_val is not None and abs(p_val - m_val) >= 0.15:
+                return f"{p_val:.1f}p/{m_val:.1f}m{spd_txt}"
+            val = p_val if p_val is not None else (m_val or 0.0)
+            return f"{val:.1f}{spd_txt}"
 
         if dense:
-            spd_end = speedups[-1]
-            txt = f"{ys[-1]:.1f} ({spd_end:.2f}×)" if isinstance(spd_end, (int, float)) else f"{ys[-1]:.1f}"
-            end_labels.append((xs[-1], ys[-1], txt, color))
+            y_anchor = primary_ys[-1]
+            if y_anchor is not None:
+                txt = _fmt_tps_label(pooled_ys[-1], mean_ys[-1], speedups[-1])
+                end_labels.append((xs[-1], y_anchor, txt, color))
         else:
-            for x, y, spd in zip(xs, ys, speedups):
+            for x, p_val, m_val, spd in zip(xs, pooled_ys, mean_ys, speedups):
                 if x == 0:
                     continue
-                txt = f"{y:.1f} ({spd:.2f}×)" if isinstance(spd, (int, float)) else f"{y:.1f}"
-                labels_by_x.setdefault(x, []).append((y, txt, color))
+                y_anchor = max(v for v in (p_val, m_val) if v is not None)
+                txt = _fmt_tps_label(p_val, m_val, spd)
+                labels_by_x.setdefault(x, []).append((y_anchor, txt, color))
 
     ax.set_xlabel("Draft Tokens (0 = No-Speculation Baseline)", labelpad=6)
     ax.set_ylabel("Decode Speed (tokens / sec)", labelpad=6)
-    y_top = max(10.0, max_y * 1.18)
+    y_top = max(10.0, max_y * 1.20)
     ax.set_ylim(0, y_top)
+
+    if has_pooled:
+        style_handles = [
+            Line2D(
+                [0],
+                [0],
+                color=theme.text_secondary,
+                linestyle="-",
+                lw=2.2,
+                marker="o",
+                markersize=5.6,
+                markerfacecolor=theme.text_secondary,
+                markeredgecolor=theme.card_bg,
+                markeredgewidth=1.2,
+                label="Pooled TPS",
+            ),
+            Line2D(
+                [0],
+                [0],
+                color=theme.text_secondary,
+                linestyle="--",
+                dashes=(3, 2),
+                lw=1.7,
+                alpha=0.85,
+                marker="s",
+                markersize=4.6,
+                markerfacecolor=theme.card_bg,
+                markeredgecolor=theme.text_secondary,
+                markeredgewidth=1.3,
+                label="Mean TPS",
+            ),
+        ]
+        ax.legend(
+            handles=style_handles,
+            loc="upper right",
+            bbox_to_anchor=(1.0, 1.13),
+            ncol=2,
+            fontsize=8.0,
+            handlelength=2.4,
+            columnspacing=1.1,
+            frameon=False,
+        )
 
     if all_x:
         uniq_x = sorted(set(all_x))
         ax.set_xticks(uniq_x)
         span = max(uniq_x) - min(uniq_x) if len(uniq_x) > 1 else 2
-        right_pad = 0.34 * span if dense else 0.16 * span
+        right_pad = (0.46 if has_pooled else 0.34) * span if dense else (0.20 if has_pooled else 0.16) * span
         ax.set_xlim(min(uniq_x) - 0.12 * span, max(uniq_x) + right_pad)
 
         # Baseline tags cleanly above/beside x=0
@@ -687,7 +822,7 @@ def _draw_throughput_panel(
                     txt,
                     va="center",
                     ha="left",
-                    fontsize=8.1,
+                    fontsize=7.9,
                     fontweight="bold",
                     color=color,
                     zorder=5,
@@ -707,7 +842,7 @@ def _draw_throughput_panel(
                         txt,
                         ha="center",
                         va="bottom",
-                        fontsize=8.2,
+                        fontsize=8.0,
                         fontweight="bold",
                         color=color,
                         path_effects=[pe.withStroke(linewidth=2.4, foreground=theme.card_bg)],
@@ -868,7 +1003,8 @@ def _draw_matrix_panel(
         return
 
     grid = np.full((len(series_labels), len(draft_ns)), np.nan)
-    tps_grid: list[list[float | None]] = [[None for _ in draft_ns] for _ in series_labels]
+    mean_tps_grid: list[list[float | None]] = [[None for _ in draft_ns] for _ in series_labels]
+    pooled_tps_grid: list[list[float | None]] = [[None for _ in draft_ns] for _ in series_labels]
     spd_grid: list[list[float | None]] = [[None for _ in draft_ns] for _ in series_labels]
 
     for i, label in enumerate(series_labels):
@@ -877,10 +1013,10 @@ def _draw_matrix_panel(
             row = by_n.get(n)
             if row and row.get("acceptance_rate") is not None:
                 grid[i, j] = float(row["acceptance_rate"]) * 100.0
-            if row and row.get("avg_predicted_per_second") is not None:
-                tps_grid[i][j] = float(row["avg_predicted_per_second"])
-            if row and isinstance(row.get("speedup_vs_baseline"), (int, float)):
-                spd_grid[i][j] = float(row["speedup_vs_baseline"])
+            if row:
+                mean_tps_grid[i][j] = _row_mean_tps(row)
+                pooled_tps_grid[i][j] = _row_pooled_tps(row)
+                spd_grid[i][j] = _row_primary_speedup(row)
 
     cmap = LinearSegmentedColormap.from_list(f"specbench_{theme.name}", list(theme.heatmap_stops))
     ax.imshow(
@@ -895,20 +1031,28 @@ def _draw_matrix_panel(
     for i in range(len(series_labels)):
         for j in range(len(draft_ns)):
             val = grid[i, j]
-            tps = tps_grid[i][j]
+            mean_tps = mean_tps_grid[i][j]
+            pooled_tps = pooled_tps_grid[i][j]
             spd = spd_grid[i][j]
             if np.isnan(val):
                 cell_text = "—"
                 txt_color = theme.text_muted
             else:
-                line2_parts = []
-                if tps is not None:
-                    line2_parts.append(f"{tps:.1f} t/s")
-                if spd is not None:
-                    line2_parts.append(f"{spd:.2f}×")
-                cell_text = f"{val:.1f}%"
-                if line2_parts:
-                    cell_text += f"\n{' · '.join(line2_parts)}"
+                if pooled_tps is not None and mean_tps is not None and abs(pooled_tps - mean_tps) >= 0.15:
+                    tps_line = f"{pooled_tps:.1f}p / {mean_tps:.1f}m t/s"
+                    cell_text = f"{val:.1f}%\n{tps_line}"
+                    if spd is not None:
+                        cell_text += f"\n{spd:.2f}×"
+                else:
+                    tps_val = pooled_tps if pooled_tps is not None else mean_tps
+                    line2_parts = []
+                    if tps_val is not None:
+                        line2_parts.append(f"{tps_val:.1f} t/s")
+                    if spd is not None:
+                        line2_parts.append(f"{spd:.2f}×")
+                    cell_text = f"{val:.1f}%"
+                    if line2_parts:
+                        cell_text += f"\n{' · '.join(line2_parts)}"
                 if theme.name == "light":
                     txt_color = "#FFFFFF" if val >= 58.0 else "#0F172A"
                 else:
@@ -919,10 +1063,10 @@ def _draw_matrix_panel(
                 cell_text,
                 ha="center",
                 va="center",
-                fontsize=8.3,
+                fontsize=7.9 if "\n" in cell_text and cell_text.count("\n") >= 2 else 8.3,
                 fontweight="bold",
                 color=txt_color,
-                linespacing=1.25,
+                linespacing=1.20,
             )
 
     ax.set_xticks(range(len(draft_ns)))
@@ -1049,6 +1193,136 @@ def _save_single_chart(
     return out_path
 
 
+def _draw_mean_vs_pooled_tps_panel(
+    ax: Axes,
+    series_map: dict[str, list[dict[str, Any]]],
+    theme: Theme,
+) -> None:
+    _style_card_axes(ax, theme)
+    ax.grid(axis="x", color=theme.grid, linestyle="-", linewidth=0.8, alpha=0.95, zorder=0)
+    ax.grid(axis="y", visible=False)
+
+    entries: list[tuple[str, float | None, float | None]] = []
+    for label, srows in series_map.items():
+        for r in srows:
+            mean_val = _row_mean_tps(r)
+            pooled_val = _row_pooled_tps(r)
+            if mean_val is None and pooled_val is None:
+                continue
+            n = int(r.get("draft_n_max") or 0)
+            step_lbl = "Base (0)" if n == 0 else f"N={n}"
+            entries.append((f"{label} · {step_lbl}", pooled_val, mean_val))
+
+    if not entries:
+        ax.text(
+            0.5,
+            0.5,
+            "No throughput readings recorded",
+            ha="center",
+            va="center",
+            transform=ax.transAxes,
+            color=theme.text_muted,
+            fontsize=9.5,
+        )
+        ax.set_xticks([])
+        ax.set_yticks([])
+        return
+
+    y_pos = np.arange(len(entries))
+    bar_h = 0.36
+    pooled_vals = [e[1] if e[1] is not None else 0.0 for e in entries]
+    mean_vals = [e[2] if e[2] is not None else 0.0 for e in entries]
+    has_pooled = any(e[1] is not None for e in entries)
+    has_mean = any(e[2] is not None for e in entries)
+
+    pooled_color = theme.palette[0]
+    mean_color = theme.palette[2]
+
+    if has_pooled and has_mean:
+        ax.barh(
+            y_pos - bar_h / 2,
+            pooled_vals,
+            height=bar_h,
+            color=pooled_color,
+            alpha=0.92,
+            label="Pooled TPS (Σ tokens / Σ time)",
+            zorder=3,
+        )
+        ax.barh(
+            y_pos + bar_h / 2,
+            mean_vals,
+            height=bar_h,
+            color=mean_color,
+            alpha=0.88,
+            label="Mean TPS (unweighted sample mean)",
+            zorder=3,
+        )
+    elif has_pooled:
+        ax.barh(y_pos, pooled_vals, height=0.55, color=pooled_color, alpha=0.92, label="Pooled TPS", zorder=3)
+    else:
+        ax.barh(y_pos, mean_vals, height=0.55, color=mean_color, alpha=0.88, label="Mean TPS", zorder=3)
+
+    max_val = max((*pooled_vals, *mean_vals, 1.0))
+    for idx, (_, p_val, m_val) in enumerate(entries):
+        if has_pooled and has_mean:
+            if p_val is not None:
+                ax.text(
+                    p_val + max_val * 0.015,
+                    idx - bar_h / 2,
+                    f"{p_val:.1f}",
+                    va="center",
+                    ha="left",
+                    fontsize=7.6,
+                    fontweight="bold",
+                    color=theme.text_primary,
+                    zorder=5,
+                )
+            if m_val is not None:
+                delta_txt = ""
+                if p_val is not None and p_val > 0 and abs(m_val - p_val) >= 0.15:
+                    pct = ((m_val - p_val) / p_val) * 100.0
+                    delta_txt = f" ({pct:+.1f}%)"
+                ax.text(
+                    m_val + max_val * 0.015,
+                    idx + bar_h / 2,
+                    f"{m_val:.1f}{delta_txt}",
+                    va="center",
+                    ha="left",
+                    fontsize=7.6,
+                    fontweight="bold",
+                    color=theme.text_secondary,
+                    zorder=5,
+                )
+        else:
+            v = p_val if p_val is not None else (m_val or 0.0)
+            ax.text(
+                v + max_val * 0.015,
+                idx,
+                f"{v:.1f}",
+                va="center",
+                ha="left",
+                fontsize=7.8,
+                fontweight="bold",
+                color=theme.text_primary,
+                zorder=5,
+            )
+
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels([e[0] for e in entries], fontsize=7.8, color=theme.text_secondary)
+    ax.invert_yaxis()
+    ax.set_xlabel("Decode Throughput (tokens / sec)", labelpad=6)
+    ax.set_xlim(0, max_val * 1.28)
+    ax.legend(
+        loc="upper right",
+        bbox_to_anchor=(1.0, 1.11),
+        ncol=2,
+        fontsize=8.0,
+        handlelength=1.4,
+        columnspacing=1.2,
+        frameon=False,
+    )
+
+
 def generate_visualizations(
     rows: list[dict[str, Any]],
     output_dir: str | Path,
@@ -1070,6 +1344,12 @@ def generate_visualizations(
         for idx, label in enumerate(series_map.keys())
     }
     header_title, subtitle = _build_header_strings(rows, shared_base, compact_map, title)
+    has_pooled_tps = any(_row_pooled_tps(r) is not None for r in rows)
+    tps_panel_title = (
+        "Decode Throughput (Pooled vs Mean TPS)"
+        if has_pooled_tps
+        else "Decode Throughput & Speedup"
+    )
 
     # Compute exact dynamic layout geometry for 2x2 dashboard (zero collisions possible)
     series_labels = list(series_map.keys())
@@ -1151,10 +1431,10 @@ def generate_visualizations(
         fig,
         (col2_x, row1_y, card_w, card_h),
         theme,
-        title="Decode Throughput & Speedup",
+        title=tps_panel_title,
         inner_left=0.056,
         inner_right=0.026,
-        inner_top=0.058,
+        inner_top=0.072 if has_pooled_tps else 0.058,
         inner_bottom=0.056,
     )
     ax_mem = _create_card_panel(
@@ -1205,7 +1485,7 @@ def generate_visualizations(
         theme,
         header_title,
         subtitle,
-        "Decode Throughput & Speedup",
+        tps_panel_title,
         legend_entries=legend_entries,
         inner_left=0.088,
     )
@@ -1220,9 +1500,42 @@ def generate_visualizations(
         inner_left=min(0.24, max(0.14, 0.0082 * max_mem_lbl + 0.03)),
     )
 
+    # Standalone Mean vs Pooled TPS comparison chart (scales height dynamically with entry count)
+    n_entries = sum(
+        1
+        for srows in series_map.values()
+        for r in srows
+        if _row_mean_tps(r) is not None or _row_pooled_tps(r) is not None
+    )
+    max_entry_lbl = max(
+        (len(f"{lbl} · Base (0)") for lbl in series_labels),
+        default=16,
+    )
+    cmp_fig_h = max(5.8, min(14.0, 2.2 + 0.36 * n_entries))
+    cmp_fig = plt.figure(figsize=(10.6, cmp_fig_h), dpi=240)
+    cmp_fig.patch.set_facecolor(theme.canvas_bg)
+    cmp_fig.text(0.035, 0.965, header_title, fontsize=13.5, fontweight="bold", color=theme.text_primary, va="top")
+    if subtitle:
+        cmp_fig.text(0.035, 0.922, subtitle, fontsize=8.8, color=theme.text_muted, va="top")
+    ax_cmp = _create_card_panel(
+        cmp_fig,
+        (0.03, 0.04, 0.94, 0.84),
+        theme,
+        title="Mean vs Pooled Decode Throughput (TPS)",
+        inner_left=min(0.32, max(0.16, 0.0078 * max_entry_lbl + 0.03)),
+        inner_right=0.035,
+        inner_top=0.10,
+        inner_bottom=0.09,
+    )
+    _draw_mean_vs_pooled_tps_panel(ax_cmp, series_map, theme)
+    mean_pooled_path = out_dir / f"mean_vs_pooled_tps.{fmt}"
+    cmp_fig.savefig(mean_pooled_path, dpi=240, facecolor=theme.canvas_bg)
+    plt.close(cmp_fig)
+
     return {
         "dashboard": dashboard_path,
         "acceptance_rate": acc_path,
         "throughput_speedup": tps_path,
+        "mean_vs_pooled_tps": mean_pooled_path,
         "memory_overhead": mem_path,
     }

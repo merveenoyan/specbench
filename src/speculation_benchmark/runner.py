@@ -10,16 +10,51 @@ from typing import Any, Callable
 from rich.console import Console
 from rich.table import Table
 
-from speculation_benchmark.backends.base import SpeculationBackend
+from speculation_benchmark.backends.base import SpeculationBackend, SpeculationStatus
 from speculation_benchmark.backends.llamacpp import (
     LlamaCppServerBackend,
     detect_hardware_tag,
     discover_hf_sidecar_file,
 )
-from speculation_benchmark.config import BenchmarkConfig, is_quantized_label
+from speculation_benchmark.config import BenchmarkConfig, GenerationConfig, is_quantized_label
 from speculation_benchmark.publisher import publish_results
 from speculation_benchmark.suites.base import BenchmarkSample
 from speculation_benchmark.suites.loaders import load_all_suites
+
+
+WARMUP_MESSAGES: list[dict[str, Any]] = [
+    {"role": "user", "content": "Reply with OK."},
+]
+
+
+class BaselineIsolationError(RuntimeError):
+    """Raised when speculation or a draft model is detected during a n=0 baseline step."""
+
+
+def _run_warmup(
+    backend: SpeculationBackend,
+    config: BenchmarkConfig,
+    *,
+    draft_n_max: int,
+    console: Console,
+) -> None:
+    """Execute one unmeasured warmup request after a server restart."""
+    warmup_gen = GenerationConfig(
+        max_tokens=min(config.generation.max_tokens, 16),
+        temperature=0.0,
+        seed=config.generation.seed,
+        extra_body=dict(config.generation.extra_body),
+    )
+    resp = backend.complete(WARMUP_MESSAGES, warmup_gen)
+    if draft_n_max == 0 and (resp.timings.draft_n > 0 or resp.timings.draft_n_accepted > 0):
+        raise BaselineIsolationError(
+            f"Baseline isolation violation during warmup: server drafted {resp.timings.draft_n} token(s) "
+            f"(accepted {resp.timings.draft_n_accepted}) when draft_n_max=0."
+        )
+    console.print(
+        f"  [dim]Warmup complete (unmeasured):[/dim] "
+        f"{resp.timings.predicted_n} tokens in {resp.latency_s:.2f}s"
+    )
 
 
 @dataclass
@@ -64,6 +99,7 @@ def aggregate_summary_row(
     draft_n_max: int,
     effective_draft_n_max: int | None = None,
     detected_speculator_file: str | None = None,
+    speculation_status: SpeculationStatus | None = None,
     timestamp_utc: str,
     hardware: str,
     llama_version: str,
@@ -75,6 +111,7 @@ def aggregate_summary_row(
     total_predicted = sum(int(row["predicted_tokens"]) for row in ok_rows)
     total_draft_n = sum(int(row["draft_n"]) for row in ok_rows)
     total_accepted = sum(int(row["draft_n_accepted"]) for row in ok_rows)
+    total_cached_prompt = sum(int(row.get("cached_prompt_tokens") or 0) for row in sample_rows)
 
     pooled_accept = (total_accepted / total_draft_n) if total_draft_n > 0 else None
     sample_rates = [
@@ -92,6 +129,24 @@ def aggregate_summary_row(
         for row in ok_rows
         if row["predicted_per_second"] is not None
     ]
+    mean_tps = statistics.mean(pred_speeds) if pred_speeds else None
+
+    pooled_pred_tokens = 0
+    pooled_pred_ms = 0.0
+    for row in ok_rows:
+        tokens = int(row["predicted_tokens"])
+        pred_ms = row.get("predicted_ms")
+        if isinstance(pred_ms, (int, float)) and pred_ms > 0:
+            pooled_pred_tokens += tokens
+            pooled_pred_ms += float(pred_ms)
+        else:
+            tps_val = row.get("predicted_per_second")
+            if tokens > 0 and isinstance(tps_val, (int, float)) and tps_val > 0:
+                pooled_pred_tokens += tokens
+                pooled_pred_ms += (tokens / float(tps_val)) * 1000.0
+    pooled_tps = (pooled_pred_tokens / (pooled_pred_ms / 1000.0)) if pooled_pred_ms > 0 else None
+    total_predicted_ms = pooled_pred_ms if pooled_pred_ms > 0 else None
+
     latencies = [float(row["latency_s"]) for row in ok_rows]
 
     source_datasets = sorted({str(row["source_dataset"]) for row in sample_rows})
@@ -100,6 +155,43 @@ def aggregate_summary_row(
         config,
         detected_speculator_file,
     )
+
+    warnings: list[str] = list(speculation_status.warnings) if speculation_status is not None else []
+    silent_fallback = bool(speculation_status.silent_fallback) if speculation_status is not None else False
+
+    if draft_n_max > 0:
+        multi_token_ok = [row for row in ok_rows if int(row["predicted_tokens"]) > 1]
+        zero_draft_ok = [row for row in multi_token_ok if int(row["draft_n"]) == 0]
+        if multi_token_ok and len(zero_draft_ok) == len(multi_token_ok):
+            silent_fallback = True
+            warnings.append(
+                f"Silent fallback: draft_n == 0 across all {len(multi_token_ok)} multi-token completions "
+                f"at draft_n_max={draft_n_max} (spec_type={spec_type})."
+            )
+        elif zero_draft_ok:
+            silent_fallback = True
+            warnings.append(
+                f"Partial silent fallback: {len(zero_draft_ok)}/{len(multi_token_ok)} multi-token completions "
+                f"had draft_n == 0 at draft_n_max={draft_n_max}."
+            )
+
+    if not config.server.cache_prompt and total_cached_prompt > 0:
+        warnings.append(
+            f"Unintended KV cache reuse: {total_cached_prompt} cached prompt tokens observed despite cache_prompt=False."
+        )
+
+    if draft_n_max == 0:
+        active_spec_type = "none"
+    elif speculation_status is not None:
+        active_spec_type = speculation_status.effective_spec_type
+        if silent_fallback and total_draft_n == 0 and not speculation_status.active_spec_types:
+            active_spec_type = "none"
+    elif silent_fallback and total_draft_n == 0:
+        active_spec_type = "none"
+    else:
+        active_spec_type = spec_type
+
+    deduped_warnings = list(dict.fromkeys(warnings))
 
     return {
         "run_id": config.run_id,
@@ -117,25 +209,33 @@ def aggregate_summary_row(
         "speculator_is_quantized": spec_is_quantized,
         "speculator_mode": config.model.speculator_mode,
         "spec_type": spec_type,
+        "active_spec_type": active_spec_type,
         "draft_n_max": int(draft_n_max),
         "effective_draft_n_max": int(
             effective_draft_n_max if effective_draft_n_max is not None else draft_n_max
         ),
+        "silent_fallback": silent_fallback,
+        "verification_warnings": "; ".join(deduped_warnings),
         "capability": capability,
         "source_datasets": ", ".join(source_datasets),
         "samples_total": len(sample_rows),
         "samples_ok": len(ok_rows),
         "samples_failed": len(sample_rows) - len(ok_rows),
         "total_prompt_tokens": total_prompt,
+        "total_cached_prompt_tokens": total_cached_prompt,
         "total_predicted_tokens": total_predicted,
+        "total_predicted_ms": total_predicted_ms,
         "total_draft_n": total_draft_n,
         "total_draft_n_accepted": total_accepted,
         "acceptance_rate": pooled_accept,
         "mean_sample_acceptance_rate": statistics.mean(sample_rates) if sample_rates else None,
         "avg_prompt_per_second": statistics.mean(prompt_speeds) if prompt_speeds else None,
-        "avg_predicted_per_second": statistics.mean(pred_speeds) if pred_speeds else None,
+        "avg_predicted_per_second": mean_tps,
+        "mean_tps": mean_tps,
+        "pooled_tps": pooled_tps,
         "avg_latency_s": statistics.mean(latencies) if latencies else None,
         "speedup_vs_baseline": None,
+        "pooled_speedup_vs_baseline": None,
         "gpu_memory_peak_mib": gpu_memory_peak_mib,
         "speculator_extra_gpu_memory_mib": None,
         "max_tokens": config.generation.max_tokens,
@@ -144,13 +244,20 @@ def aggregate_summary_row(
 
 
 def attach_baseline_metrics(summary_rows: list[dict[str, Any]]) -> None:
-    """Populate `speedup_vs_baseline` and `speculator_extra_gpu_memory_mib` vs draft_n_max == 0."""
+    """Populate `speedup_vs_baseline`, `pooled_speedup_vs_baseline`, and `speculator_extra_gpu_memory_mib` vs draft_n_max == 0."""
     baseline_tps_by_cap: dict[str, float] = {}
+    baseline_pooled_tps_by_cap: dict[str, float] = {}
     baseline_gpu_mib: float | None = None
     for row in summary_rows:
         if row["draft_n_max"] == 0:
-            if row.get("avg_predicted_per_second"):
-                baseline_tps_by_cap[str(row["capability"])] = float(row["avg_predicted_per_second"])
+            mean_val = row.get("mean_tps")
+            if mean_val is None:
+                mean_val = row.get("avg_predicted_per_second")
+            if mean_val:
+                baseline_tps_by_cap[str(row["capability"])] = float(mean_val)
+            pooled_val = row.get("pooled_tps")
+            if pooled_val:
+                baseline_pooled_tps_by_cap[str(row["capability"])] = float(pooled_val)
             if row.get("gpu_memory_peak_mib") is not None:
                 mem = float(row["gpu_memory_peak_mib"])
                 baseline_gpu_mib = mem if baseline_gpu_mib is None else max(baseline_gpu_mib, mem)
@@ -158,9 +265,16 @@ def attach_baseline_metrics(summary_rows: list[dict[str, Any]]) -> None:
     for row in summary_rows:
         cap = str(row["capability"])
         base_tps = baseline_tps_by_cap.get(cap)
-        tps = row.get("avg_predicted_per_second")
+        tps = row.get("mean_tps")
+        if tps is None:
+            tps = row.get("avg_predicted_per_second")
         if base_tps and base_tps > 0 and isinstance(tps, (int, float)):
             row["speedup_vs_baseline"] = float(tps) / base_tps
+
+        base_pooled = baseline_pooled_tps_by_cap.get(cap)
+        pooled_tps = row.get("pooled_tps")
+        if base_pooled and base_pooled > 0 and isinstance(pooled_tps, (int, float)):
+            row["pooled_speedup_vs_baseline"] = float(pooled_tps) / base_pooled
 
         mem = row.get("gpu_memory_peak_mib")
         if baseline_gpu_mib is not None and isinstance(mem, (int, float)):
@@ -200,15 +314,31 @@ def render_summary_table(summary_rows: list[dict[str, Any]], console: Console) -
     table.add_column("OK/Total", justify="right")
     table.add_column("Accept Rate", justify="right", style="green")
     table.add_column("Accepted / Drafted", justify="right")
-    table.add_column("Pred tok/s", justify="right")
+    table.add_column("Mean tok/s", justify="right")
+    table.add_column("Pooled tok/s", justify="right")
     table.add_column("Speedup", justify="right")
     table.add_column("Peak GPU (MiB)", justify="right")
     table.add_column("Extra GPU (MiB)", justify="right")
+    table.add_column("Status")
 
     for row in summary_rows:
         acc = f"{row['acceptance_rate']:.4f}" if row["acceptance_rate"] is not None else "n/a"
-        tps = f"{row['avg_predicted_per_second']:.2f}" if row["avg_predicted_per_second"] is not None else "n/a"
-        spd = f"{row['speedup_vs_baseline']:.2f}x" if row["speedup_vs_baseline"] is not None else "n/a"
+        mean_val = row.get("mean_tps")
+        if mean_val is None:
+            mean_val = row.get("avg_predicted_per_second")
+        mean_tps = f"{mean_val:.2f}" if mean_val is not None else "n/a"
+        pooled_val = row.get("pooled_tps")
+        pooled_tps = f"{pooled_val:.2f}" if pooled_val is not None else "n/a"
+        mean_spd = row.get("speedup_vs_baseline")
+        pooled_spd = row.get("pooled_speedup_vs_baseline")
+        if pooled_spd is not None and mean_spd is not None and abs(pooled_spd - mean_spd) >= 0.01:
+            spd = f"{pooled_spd:.2f}x (m:{mean_spd:.2f}x)"
+        elif pooled_spd is not None:
+            spd = f"{pooled_spd:.2f}x"
+        elif mean_spd is not None:
+            spd = f"{mean_spd:.2f}x"
+        else:
+            spd = "n/a"
         peak_gpu = f"{row['gpu_memory_peak_mib']:.0f}" if row.get("gpu_memory_peak_mib") is not None else "n/a"
         extra_gpu = (
             f"{row['speculator_extra_gpu_memory_mib']:+.0f}"
@@ -219,17 +349,34 @@ def render_summary_table(summary_rows: list[dict[str, Any]], console: Console) -
         eff_n = row.get("effective_draft_n_max")
         if eff_n is not None and eff_n != row["draft_n_max"]:
             draft_label = f"{row['draft_n_max']} (eff {eff_n})"
+
+        spec_label = str(row["spec_type"])
+        active_spec = row.get("active_spec_type")
+        if active_spec and active_spec != spec_label:
+            spec_label = f"{spec_label} -> {active_spec}"
+
+        flags: list[str] = []
+        if row.get("silent_fallback"):
+            flags.append("[bold red]FALLBACK[/bold red]")
+        if int(row.get("total_cached_prompt_tokens") or 0) > 0:
+            flags.append("[bold red]CACHE_REUSE[/bold red]")
+        if eff_n is not None and eff_n != row["draft_n_max"]:
+            flags.append("[yellow]CLAMPED[/yellow]")
+        status_label = ", ".join(flags) if flags else "[green]OK[/green]"
+
         table.add_row(
             str(row["capability"]),
             draft_label,
-            str(row["spec_type"]),
+            spec_label,
             f"{row['samples_ok']}/{row['samples_total']}",
             acc,
             f"{row['total_draft_n_accepted']}/{row['total_draft_n']}",
-            tps,
+            mean_tps,
+            pooled_tps,
             spd,
             peak_gpu,
             extra_gpu,
+            status_label,
         )
     console.print(table)
 
@@ -327,17 +474,28 @@ def run_benchmark(
                 config,
                 detected_speculator_file,
             )
+            get_status = getattr(backend, "speculation_status", None)
+            spec_status: SpeculationStatus | None = get_status() if callable(get_status) else None
+
             effective_draft_n = backend.effective_draft_n_max()
             if effective_draft_n is None:
                 effective_draft_n = draft_n_max
-            if effective_draft_n != draft_n_max:
+            if spec_status is not None and spec_status.warnings:
+                for warn_msg in spec_status.warnings:
+                    tag = "[bold red]Silent fallback:[/bold red]" if spec_status.silent_fallback else "[yellow]Warning:[/yellow]"
+                    console.print(f"  {tag} {warn_msg}")
+            elif effective_draft_n != draft_n_max:
                 console.print(
                     f"  [yellow]Warning:[/yellow] requested draft_n_max={draft_n_max} was clamped "
                     f"by llama.cpp to effective_draft_n_max={effective_draft_n}."
                 )
+
+            startup_silent_fallback = bool(spec_status.silent_fallback) if spec_status is not None else False
             step_summary_rows: list[dict[str, Any]] = []
 
             try:
+                _run_warmup(backend, config, draft_n_max=draft_n_max, console=console)
+
                 for capability, samples in suites_by_cap.items():
                     console.print(f"  Running capability=[cyan]{capability}[/cyan] ({len(samples)} samples)...")
                     cap_sample_rows: list[dict[str, Any]] = []
@@ -346,6 +504,33 @@ def run_benchmark(
                         try:
                             resp = backend.complete(sample.messages, config.generation)
                             timings = resp.timings
+                            if draft_n_max == 0 and (timings.draft_n > 0 or timings.draft_n_accepted > 0):
+                                raise BaselineIsolationError(
+                                    f"Baseline isolation violation on sample={sample.sample_id}: "
+                                    f"server drafted {timings.draft_n} token(s) "
+                                    f"(accepted {timings.draft_n_accepted}) when draft_n_max=0."
+                                )
+
+                            cache_reuse_error = ""
+                            sample_ok = True
+                            if not config.server.cache_prompt and timings.cache_n > 0:
+                                sample_ok = False
+                                cache_reuse_error = (
+                                    f"Unintended KV cache reuse detected (cache_n={timings.cache_n} > 0) "
+                                    "despite cache_prompt=False."
+                                )
+                                console.print(
+                                    f"  [bold red]KV cache reuse:[/bold red] sample={sample.sample_id} "
+                                    f"reused {timings.cache_n} cached prompt token(s)."
+                                )
+
+                            sample_silent_fallback = bool(
+                                draft_n_max > 0
+                                and (
+                                    startup_silent_fallback
+                                    or (sample_ok and int(timings.predicted_n) > 1 and int(timings.draft_n) == 0)
+                                )
+                            )
                             row = {
                                 "run_id": config.run_id,
                                 "timestamp_utc": timestamp_utc,
@@ -364,14 +549,16 @@ def run_benchmark(
                                 "spec_type": spec_type,
                                 "draft_n_max": int(draft_n_max),
                                 "effective_draft_n_max": int(effective_draft_n),
+                                "silent_fallback": sample_silent_fallback,
                                 "capability": capability,
                                 "source_dataset": sample.source_dataset,
                                 "sample_id": sample.sample_id,
                                 "has_images": bool(sample.has_images),
-                                "ok": True,
-                                "error": "",
+                                "ok": sample_ok,
+                                "error": cache_reuse_error,
                                 "finish_reason": resp.finish_reason or "",
                                 "prompt_tokens": int(timings.prompt_n),
+                                "cached_prompt_tokens": int(timings.cache_n),
                                 "predicted_tokens": int(timings.predicted_n),
                                 "draft_n": int(timings.draft_n),
                                 "draft_n_accepted": int(timings.draft_n_accepted),
@@ -384,6 +571,8 @@ def run_benchmark(
                                 "max_tokens": config.generation.max_tokens,
                                 "temperature": config.generation.temperature,
                             }
+                        except BaselineIsolationError:
+                            raise
                         except Exception as exc:
                             row = {
                                 "run_id": config.run_id,
@@ -403,6 +592,7 @@ def run_benchmark(
                                 "spec_type": spec_type,
                                 "draft_n_max": int(draft_n_max),
                                 "effective_draft_n_max": int(effective_draft_n),
+                                "silent_fallback": startup_silent_fallback,
                                 "capability": capability,
                                 "source_dataset": sample.source_dataset,
                                 "sample_id": sample.sample_id,
@@ -411,6 +601,7 @@ def run_benchmark(
                                 "error": str(exc),
                                 "finish_reason": "",
                                 "prompt_tokens": 0,
+                                "cached_prompt_tokens": 0,
                                 "predicted_tokens": 0,
                                 "draft_n": 0,
                                 "draft_n_accepted": 0,
@@ -433,15 +624,15 @@ def run_benchmark(
                         draft_n_max=draft_n_max,
                         effective_draft_n_max=effective_draft_n,
                         detected_speculator_file=detected_speculator_file,
+                        speculation_status=spec_status,
                         timestamp_utc=timestamp_utc,
                         hardware=hardware,
                         llama_version=llama_version,
                     )
-                    if draft_n_max > 0 and summary_row["samples_ok"] > 0 and summary_row["total_draft_n"] == 0:
+                    if summary_row["silent_fallback"] and summary_row["samples_ok"] > 0:
                         console.print(
-                            f"  [yellow]Warning:[/yellow] draft_n == 0 for capability={capability} "
-                            f"at draft_n_max={draft_n_max}. Check that --spec-type ({spec_type}) "
-                            f"matches your speculator architecture."
+                            f"  [bold red]Silent fallback flagged[/bold red] for capability={capability} "
+                            f"at draft_n_max={draft_n_max}: {summary_row['verification_warnings']}"
                         )
                     step_summary_rows.append(summary_row)
                     all_summary_rows.append(summary_row)

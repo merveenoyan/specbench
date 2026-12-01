@@ -15,8 +15,13 @@ from typing import Any
 
 import httpx
 
-from speculation_benchmark.backends.base import CompletionResponse, CompletionTimings
+from speculation_benchmark.backends.base import (
+    CompletionResponse,
+    CompletionTimings,
+    SpeculationStatus,
+)
 from speculation_benchmark.config import (
+    SPEC_TYPE_SIDECAR_PREFIXES,
     GenerationConfig,
     ModelSpec,
     ServerConfig,
@@ -117,7 +122,45 @@ def query_process_gpu_memory_mib(root_pid: int) -> float | None:
 
 
 _CLAMP_RE = re.compile(r"clamping to\s+(\d+)", re.IGNORECASE)
+_NON_DRAFT_CLAMP_RE = re.compile(
+    r"(?:n_rs_seq|recurrent|GGML_CUDA|devices|minimum|maximum)",
+    re.IGNORECASE,
+)
 _BLOCK_SIZE_RE = re.compile(r"\bblock_size\s*=\s*(\d+)")
+_SPEC_N_MAX_RE = re.compile(
+    r"spec(?:ulative)?[^:\n]*:\s*-\s*(?:n_match=\d+,\s*)?n_max=(\d+)",
+    re.IGNORECASE,
+)
+_SPEC_SIZE_M_RE = re.compile(
+    r"spec(?:ulative)?[^:\n]*:\s*-\s*size_n=\d+,\s*size_m=(\d+)",
+    re.IGNORECASE,
+)
+_SPEC_N_DRAFT_RE = re.compile(
+    r"spec(?:ulative)?[^:\n]*:\s*-\s*n_draft=(\d+)",
+    re.IGNORECASE,
+)
+_TRUNCATE_DRAFT_RE = re.compile(r"\btruncating draft to\s+(\d+)\s+tokens", re.IGNORECASE)
+_ADDING_SPEC_IMPL_RE = re.compile(
+    r"adding speculative implementation\s+['\"]([^'\"]+)['\"]",
+    re.IGNORECASE,
+)
+_AUTO_DETECT_SPEC_RE = re.compile(
+    r"auto-detected speculative type\s+['\"]([^'\"]+)['\"]",
+    re.IGNORECASE,
+)
+_MTP_CONTEXT_RE = re.compile(r"creating\s+MTP\s+draft\s+context", re.IGNORECASE)
+_SPEC_ERROR_RE = re.compile(
+    r"(?:"
+    r"failed to load draft model"
+    r"|failed to initialize speculative decoding"
+    r"|speculative decoding not supported"
+    r"|no implementations specified for speculative decoding"
+    r"|draft model (?:vocab|eos|bos)[^\n]*must[^\n]*match"
+    r"|draft model is not eagle3"
+    r"|draft model number of sequences is incompatible"
+    r")",
+    re.IGNORECASE,
+)
 _LOADING_DRAFT_RE = re.compile(
     r"load(?:ing|ed)\s+draft\s+model\s*,?\s*['\"]([^'\"]+\.gguf)['\"]",
     re.IGNORECASE,
@@ -126,12 +169,187 @@ _CACHED_GGUF_RE = re.compile(
     r"(?:using cached file[^:]*:|downloading\s+(?:https?://\S+\s+to\s+)?)\s*['\"]?([^\s'\"]+\.gguf)['\"]?",
     re.IGNORECASE,
 )
+_ALL_SIDECAR_PREFIXES: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        prefix
+        for prefixes in SPEC_TYPE_SIDECAR_PREFIXES.values()
+        for prefix in prefixes
+    )
+)
+_SPEC_LOG_KEYWORDS: tuple[str, ...] = (
+    "spec",
+    "draft",
+    "block_size",
+    "clamp",
+    "mtp",
+    "eagle",
+    "dflash",
+    "dspark",
+    "lilicorr",
+    "ngram",
+    ".gguf",
+    "load_model",
+    "cached file",
+    "downloading",
+    "truncat",
+)
+
+# Flags stripped from `server.extra_args` during n=0 baseline runs so speculation/drafters cannot leak in.
+_BASELINE_STRIP_VALUE_FLAGS: frozenset[str] = frozenset(
+    {
+        "--spec-type",
+        "-hfd",
+        "-hfrd",
+        "--hf-repo-draft",
+        "--spec-draft-hf",
+        "-md",
+        "--model-draft",
+        "--spec-draft-model",
+        "--spec-draft-n-max",
+        "--spec-draft-n-min",
+        "--spec-draft-n-ubatch",
+        "--spec-draft-p-min",
+        "--draft-p-min",
+        "--spec-draft-p-split",
+        "--draft-p-split",
+        "--spec-draft-sampling",
+        "--spec-draft-device",
+        "-devd",
+        "--device-draft",
+        "--spec-draft-ngl",
+        "-ngld",
+        "--gpu-layers-draft",
+        "--n-gpu-layers-draft",
+        "--spec-draft-type-k",
+        "-ctkd",
+        "--cache-type-k-draft",
+        "--spec-draft-type-v",
+        "-ctvd",
+        "--cache-type-v-draft",
+        "--spec-draft-threads",
+        "-td",
+        "--threads-draft",
+        "--spec-draft-threads-batch",
+        "-tbd",
+        "--threads-batch-draft",
+        "--spec-draft-override-tensor",
+        "-otd",
+        "--override-tensor-draft",
+        "--spec-draft-n-cpu-moe",
+        "--spec-draft-ncmoe",
+        "-ncmoed",
+        "--n-cpu-moe-draft",
+        "--spec-draft-cpu-mask",
+        "-cd",
+        "--cpu-mask-draft",
+        "--spec-draft-cpu-range",
+        "-crd",
+        "--cpu-range-draft",
+        "--spec-draft-cpu-strict",
+        "--cpu-strict-draft",
+        "--spec-draft-prio",
+        "--prio-draft",
+        "--spec-draft-poll",
+        "--poll-draft",
+        "--spec-draft-cpu-mask-batch",
+        "-cbd",
+        "--cpu-mask-batch-draft",
+        "--spec-draft-cpu-strict-batch",
+        "--cpu-strict-batch-draft",
+        "--spec-draft-prio-batch",
+        "--prio-batch-draft",
+        "--spec-draft-poll-batch",
+        "--poll-batch-draft",
+        "--draft",
+        "--draft-n",
+        "--draft-max",
+        "--draft-min",
+        "--draft-n-min",
+        "-lcs",
+        "--lookup-cache-static",
+        "-lcd",
+        "--lookup-cache-dynamic",
+        "--spec-synth-len",
+        "--spec-synth-rates",
+    }
+)
+_BASELINE_STRIP_BOOL_FLAGS: frozenset[str] = frozenset(
+    {
+        "--spec-default",
+        "--fim-qwen-7b-spec",
+        "--fim-qwen-14b-spec",
+        "--spec-draft-cpu-moe",
+        "-cmoed",
+        "--cpu-moe-draft",
+        "--spec-draft-backend-sampling",
+        "--no-spec-draft-backend-sampling",
+    }
+)
 
 
-def _normalize_gguf_filename(path_str: str, spec_type: str | None = None) -> str:
+def _strip_speculation_extra_args(extra_args: list[str]) -> list[str]:
+    """Remove speculation and draft-model CLI flags from `extra_args` for n=0 baseline isolation."""
+    filtered: list[str] = []
+    i = 0
+    while i < len(extra_args):
+        tok = extra_args[i]
+        flag, has_eq, _ = tok.partition("=")
+        flag_lower = flag.lower()
+        if flag_lower in _BASELINE_STRIP_BOOL_FLAGS:
+            i += 1
+            continue
+        is_value_flag = (
+            flag_lower in _BASELINE_STRIP_VALUE_FLAGS
+            or flag_lower.startswith("--spec-draft-")
+            or flag_lower.startswith("--spec-ngram-")
+        )
+        if is_value_flag:
+            i += 1 if has_eq else 2
+            continue
+        filtered.append(tok)
+        i += 1
+    return filtered
+
+
+def _validate_cache_extra_args(extra_args: list[str], cache_prompt: bool) -> None:
+    """Prevent `extra_args` from silently re-enabling prompt caching when `cache_prompt=False`."""
+    if cache_prompt:
+        return
+    i = 0
+    while i < len(extra_args):
+        tok = extra_args[i]
+        flag, has_eq, inline_val = tok.partition("=")
+        flag_lower = flag.lower()
+        if flag_lower == "--cache-prompt":
+            raise ValueError(
+                "Conflicting `--cache-prompt` in server.extra_args while server.cache_prompt=False. "
+                "Remove `--cache-prompt` to keep KV cache reuse disabled."
+            )
+        if flag_lower == "--cache-reuse":
+            val = inline_val if has_eq else (extra_args[i + 1] if i + 1 < len(extra_args) else "")
+            try:
+                reuse_val = int(val)
+            except ValueError:
+                reuse_val = 1
+            if reuse_val != 0:
+                raise ValueError(
+                    f"Conflicting `--cache-reuse {val}` in server.extra_args while server.cache_prompt=False. "
+                    "KV cache reuse must remain disabled for isolated benchmark measurements."
+                )
+            i += 1 if has_eq else 2
+            continue
+        i += 1
+
+
+def _normalize_gguf_filename(
+    path_str: str,
+    spec_type: str | None = None,
+    *,
+    prefixes_override: tuple[str, ...] | None = None,
+) -> str:
     """Return clean GGUF filename, stripping llama.cpp's flattened `org_repo_` cache prefix when present."""
     name = Path(path_str.strip().strip("'\"")).name
-    prefixes = sidecar_prefixes_for_spec_type(spec_type)
+    prefixes = prefixes_override if prefixes_override is not None else sidecar_prefixes_for_spec_type(spec_type)
     lower = name.lower()
     for prefix in prefixes:
         if lower.startswith(prefix):
@@ -224,25 +442,191 @@ def parse_effective_draft_n_max(
     log_lines: Iterable[str],
     requested_draft_n_max: int,
 ) -> tuple[int, int | None]:
-    """Inspect llama.cpp startup logs for speculator draft-length clamping (e.g. DFlash block_size).
+    """Inspect llama.cpp startup logs for actual/clamped draft length (e.g. DFlash block_size, ngram-cache n_draft).
 
     Returns `(effective_draft_n_max, detected_block_size)`.
     """
     if requested_draft_n_max <= 0:
         return requested_draft_n_max, None
 
-    effective = requested_draft_n_max
+    reported: int | None = None
+    upper_bound: int | None = None
     block_size: int | None = None
     for line in log_lines:
         bs_match = _BLOCK_SIZE_RE.search(line)
         if bs_match:
             block_size = int(bs_match.group(1))
             if block_size > 1:
-                effective = min(effective, block_size - 1)
-        clamp_match = _CLAMP_RE.search(line)
-        if clamp_match:
-            effective = min(effective, int(clamp_match.group(1)))
+                bound = block_size - 1
+                upper_bound = bound if upper_bound is None else min(upper_bound, bound)
+
+        if not _NON_DRAFT_CLAMP_RE.search(line):
+            clamp_match = _CLAMP_RE.search(line)
+            if clamp_match:
+                bound = int(clamp_match.group(1))
+                upper_bound = bound if upper_bound is None else min(upper_bound, bound)
+
+        trunc_match = _TRUNCATE_DRAFT_RE.search(line)
+        if trunc_match:
+            bound = int(trunc_match.group(1))
+            upper_bound = bound if upper_bound is None else min(upper_bound, bound)
+
+        for pattern in (_SPEC_N_MAX_RE, _SPEC_SIZE_M_RE, _SPEC_N_DRAFT_RE):
+            m = pattern.search(line)
+            if m:
+                val = int(m.group(1))
+                if reported is None:
+                    reported = val
+                elif val != requested_draft_n_max:
+                    reported = val
+
+    effective = reported if reported is not None else requested_draft_n_max
+    if upper_bound is not None:
+        effective = min(effective, upper_bound)
     return effective, block_size
+
+
+def parse_speculation_logs(
+    log_lines: Iterable[str],
+    *,
+    requested_spec_type: str,
+    requested_draft_n_max: int,
+    startup_logs_observed: bool | None = None,
+) -> SpeculationStatus:
+    """Verify speculation activation, draft length, and baseline isolation from llama.cpp startup logs."""
+    lines = list(log_lines)
+    logs_seen = startup_logs_observed if startup_logs_observed is not None else bool(lines)
+
+    active_spec_types: list[str] = []
+    auto_detected_spec_type: str | None = None
+    mtp_context_created = False
+    error_messages: list[str] = []
+
+    for line in lines:
+        impl_match = _ADDING_SPEC_IMPL_RE.search(line)
+        if impl_match:
+            impl_name = impl_match.group(1).strip()
+            if impl_name and impl_name not in active_spec_types:
+                active_spec_types.append(impl_name)
+
+        auto_match = _AUTO_DETECT_SPEC_RE.search(line)
+        if auto_match:
+            auto_detected_spec_type = auto_match.group(1).strip()
+
+        if _MTP_CONTEXT_RE.search(line):
+            mtp_context_created = True
+
+        if _SPEC_ERROR_RE.search(line):
+            msg = line.strip()
+            if msg and msg not in error_messages:
+                error_messages.append(msg)
+
+    if requested_draft_n_max == 0:
+        # For baseline isolation checks, look for explicit draft-model loading or any sidecar GGUF download.
+        loaded_draft_file = parse_loaded_draft_file(lines, spec_type=None)
+        if loaded_draft_file is None:
+            for line in lines:
+                cached = _CACHED_GGUF_RE.search(line)
+                if cached:
+                    candidate = _normalize_gguf_filename(
+                        cached.group(1),
+                        prefixes_override=_ALL_SIDECAR_PREFIXES,
+                    )
+                    if candidate.lower().startswith(_ALL_SIDECAR_PREFIXES):
+                        loaded_draft_file = candidate
+                        break
+        effective_n = 0
+        block_size = None
+    else:
+        loaded_draft_file = parse_loaded_draft_file(lines, spec_type=requested_spec_type)
+        effective_n, block_size = parse_effective_draft_n_max(lines, requested_draft_n_max)
+
+    warnings: list[str] = []
+    silent_fallback = False
+
+    if requested_draft_n_max == 0:
+        non_none_active = [t for t in active_spec_types if t.lower() != "none"]
+        if non_none_active:
+            warnings.append(
+                f"Baseline isolation violation: speculative implementation(s) {non_none_active} "
+                "were activated when draft_n_max=0."
+            )
+        if loaded_draft_file is not None:
+            warnings.append(
+                f"Baseline isolation violation: draft model {loaded_draft_file!r} was loaded when draft_n_max=0."
+            )
+        if mtp_context_created:
+            warnings.append(
+                "Baseline isolation violation: MTP draft context was created when draft_n_max=0."
+            )
+    else:
+        requested_types = [
+            t.strip().lower()
+            for t in requested_spec_type.split(",")
+            if t.strip() and t.strip().lower() != "none"
+        ]
+        active_lower = [
+            t.strip().lower()
+            for t in active_spec_types
+            if t.strip() and t.strip().lower() != "none"
+        ]
+
+        if error_messages:
+            silent_fallback = True
+            warnings.append("Speculation startup error: " + " | ".join(error_messages))
+
+        if active_lower:
+            if requested_types and requested_types[0] not in active_lower:
+                silent_fallback = True
+                warnings.append(
+                    f"Silent fallback: requested spec_type={requested_spec_type!r} was not activated "
+                    f"(active: {', '.join(active_spec_types)})."
+                )
+            elif requested_types and any(t not in active_lower for t in requested_types):
+                missing = [t for t in requested_types if t not in active_lower]
+                warnings.append(
+                    f"Partial spec_type activation: requested={requested_types}, "
+                    f"active={active_spec_types} (missing: {missing})."
+                )
+        elif logs_seen and not mtp_context_created:
+            silent_fallback = True
+            warnings.append(
+                f"Silent fallback: no speculative implementation was activated in startup logs "
+                f"for requested --spec-type {requested_spec_type}."
+            )
+
+        if auto_detected_spec_type and requested_types and auto_detected_spec_type.lower() not in requested_types:
+            silent_fallback = True
+            warnings.append(
+                f"Silent fallback: llama.cpp auto-detected spec_type={auto_detected_spec_type!r} "
+                f"instead of requested {requested_spec_type!r}."
+            )
+
+        if effective_n == 0:
+            silent_fallback = True
+            warnings.append(
+                f"Silent fallback: requested draft_n_max={requested_draft_n_max} was reduced to 0."
+            )
+        elif effective_n != requested_draft_n_max:
+            warnings.append(
+                f"Requested draft_n_max={requested_draft_n_max} adjusted by llama.cpp to "
+                f"effective_draft_n_max={effective_n}."
+            )
+
+    return SpeculationStatus(
+        requested_spec_type="none" if requested_draft_n_max == 0 else requested_spec_type,
+        requested_draft_n_max=requested_draft_n_max,
+        effective_draft_n_max=effective_n,
+        active_spec_types=active_spec_types,
+        auto_detected_spec_type=auto_detected_spec_type,
+        loaded_draft_file=loaded_draft_file,
+        mtp_context_created=mtp_context_created,
+        detected_block_size=block_size,
+        error_messages=error_messages,
+        startup_logs_observed=logs_seen,
+        silent_fallback=silent_fallback,
+        warnings=warnings,
+    )
 
 
 def detect_llama_version(llama_cmd: list[str]) -> str | None:
@@ -323,15 +707,14 @@ def build_llama_serve_command(
                 cmd.extend(["--spec-draft-n-min", str(server.draft_n_min)])
             if server.draft_p_min is not None:
                 cmd.extend(["--spec-draft-p-min", str(server.draft_p_min)])
-        else:
-            if "ngram-mod" in spec_types:
-                cmd.extend(["--spec-ngram-mod-n-max", str(draft_n_max)])
-            if "ngram-simple" in spec_types:
-                cmd.extend(["--spec-ngram-simple-size-m", str(draft_n_max)])
-            if "ngram-map-k" in spec_types:
-                cmd.extend(["--spec-ngram-map-k-size-m", str(draft_n_max)])
-            if "ngram-map-k4v" in spec_types:
-                cmd.extend(["--spec-ngram-map-k4v-size-m", str(draft_n_max)])
+        if "ngram-mod" in spec_types:
+            cmd.extend(["--spec-ngram-mod-n-max", str(draft_n_max)])
+        if "ngram-simple" in spec_types:
+            cmd.extend(["--spec-ngram-simple-size-m", str(draft_n_max)])
+        if "ngram-map-k" in spec_types:
+            cmd.extend(["--spec-ngram-map-k-size-m", str(draft_n_max)])
+        if "ngram-map-k4v" in spec_types:
+            cmd.extend(["--spec-ngram-map-k4v-size-m", str(draft_n_max)])
 
     cmd.extend(["--host", server.host, "--port", str(port)])
 
@@ -343,8 +726,13 @@ def build_llama_serve_command(
         cmd.extend(["--flash-attn", server.flash_attn])
     cmd.extend(["--parallel", str(server.parallel)])
 
+    if not server.cache_prompt:
+        cmd.append("--no-cache-prompt")
+
     if server.extra_args:
-        cmd.extend(server.extra_args)
+        _validate_cache_extra_args(server.extra_args, cache_prompt=server.cache_prompt)
+        extra = _strip_speculation_extra_args(server.extra_args) if draft_n_max == 0 else list(server.extra_args)
+        cmd.extend(extra)
 
     return cmd
 
@@ -371,6 +759,15 @@ def parse_llama_completion(data: dict[str, Any], latency_s: float) -> Completion
     draft_n = int(raw_timings.get("draft_n") or 0)
     draft_n_accepted = int(raw_timings.get("draft_n_accepted") or 0)
 
+    prompt_tokens_details = usage.get("prompt_tokens_details")
+    cached_from_usage = (
+        int(prompt_tokens_details.get("cached_tokens") or 0)
+        if isinstance(prompt_tokens_details, dict)
+        else 0
+    )
+    raw_cache_n = raw_timings.get("cache_n")
+    cache_n = int(raw_cache_n) if isinstance(raw_cache_n, (int, float)) else cached_from_usage
+
     def _opt_float(key: str) -> float | None:
         val = raw_timings.get(key)
         return float(val) if isinstance(val, (int, float)) else None
@@ -380,6 +777,7 @@ def parse_llama_completion(data: dict[str, Any], latency_s: float) -> Completion
         predicted_n=predicted_n,
         draft_n=draft_n,
         draft_n_accepted=draft_n_accepted,
+        cache_n=cache_n,
         prompt_ms=_opt_float("prompt_ms"),
         predicted_ms=_opt_float("predicted_ms"),
         prompt_per_second=_opt_float("prompt_per_second"),
@@ -410,7 +808,10 @@ class LlamaCppServerBackend:
         self._proc: subprocess.Popen[str] | None = None
         self._client: httpx.Client | None = None
         self._log_thread: threading.Thread | None = None
+        self._log_lock = threading.Lock()
         self._log_tail: deque[str] = deque(maxlen=500)
+        self._spec_log_lines: list[str] = []
+        self._saw_startup_logs: bool = False
         self._log_file_handle: Any = None
         self._port: int | None = None
         self._last_cmd: list[str] = []
@@ -420,6 +821,7 @@ class LlamaCppServerBackend:
         self._detected_block_size: int | None = None
         self._detected_speculator_file: str | None = None
         self._detected_speculator_file_exact: bool = False
+        self._speculation_status: SpeculationStatus | None = None
         self._llama_version = detect_llama_version(server.llama_cmd)
 
     @property
@@ -437,6 +839,9 @@ class LlamaCppServerBackend:
     def detected_speculator_file(self) -> str | None:
         return self._detected_speculator_file
 
+    def speculation_status(self) -> SpeculationStatus | None:
+        return self._speculation_status
+
     def _sample_gpu_memory(self) -> None:
         if self._proc is None or self._proc.poll() is not None:
             return
@@ -447,11 +852,16 @@ class LlamaCppServerBackend:
             self._gpu_memory_peak_mib = current
 
     def runtime_metadata(self) -> dict[str, Any]:
+        status = self._speculation_status
         return {
             "backend": "llama.cpp",
             "llama_version": self._llama_version,
             "llama_cmd": self._last_cmd,
+            "cache_prompt": self.server.cache_prompt,
             "detected_speculator_file": self._detected_speculator_file,
+            "active_spec_types": list(status.active_spec_types) if status else [],
+            "silent_fallback": status.silent_fallback if status else False,
+            "speculation_warnings": list(status.warnings) if status else [],
         }
 
     def _update_detected_speculator(self, line: str) -> None:
@@ -470,14 +880,19 @@ class LlamaCppServerBackend:
         try:
             for line in iter(stream.readline, ""):
                 stripped = line.rstrip("\n")
-                self._log_tail.append(stripped)
-                if self._requested_draft_n_max is not None and self._requested_draft_n_max > 0:
-                    eff, bs = parse_effective_draft_n_max((stripped,), self._requested_draft_n_max)
-                    if bs is not None:
-                        self._detected_block_size = bs
-                    if self._effective_draft_n_max is None or eff < self._effective_draft_n_max:
-                        self._effective_draft_n_max = eff
-                    self._update_detected_speculator(stripped)
+                lower = stripped.lower()
+                with self._log_lock:
+                    self._saw_startup_logs = True
+                    self._log_tail.append(stripped)
+                    if len(self._spec_log_lines) < 2000 and any(k in lower for k in _SPEC_LOG_KEYWORDS):
+                        self._spec_log_lines.append(stripped)
+                    if self._requested_draft_n_max is not None and self._requested_draft_n_max > 0:
+                        eff, bs = parse_effective_draft_n_max((stripped,), self._requested_draft_n_max)
+                        if bs is not None:
+                            self._detected_block_size = bs
+                        if self._effective_draft_n_max is None or eff < self._effective_draft_n_max:
+                            self._effective_draft_n_max = eff
+                        self._update_detected_speculator(stripped)
                 if log_file is not None:
                     log_file.write(line)
                     log_file.flush()
@@ -490,7 +905,8 @@ class LlamaCppServerBackend:
                 pass
 
     def _recent_logs(self, max_lines: int = 30) -> str:
-        lines = list(self._log_tail)[-max_lines:]
+        with self._log_lock:
+            lines = list(self._log_tail)[-max_lines:]
         return "\n".join(lines)
 
     def start(self, draft_n_max: int) -> None:
@@ -500,14 +916,17 @@ class LlamaCppServerBackend:
         self._port = port
         cmd = build_llama_serve_command(self.model, self.server, draft_n_max=draft_n_max, port=port)
         self._last_cmd = cmd
-        self._log_tail.clear()
+        with self._log_lock:
+            self._log_tail.clear()
+            self._spec_log_lines.clear()
+            self._saw_startup_logs = False
         self._gpu_memory_peak_mib = None
         self._requested_draft_n_max = draft_n_max
         self._effective_draft_n_max = draft_n_max
         self._detected_block_size = None
-        if draft_n_max > 0:
-            self._detected_speculator_file = None
-            self._detected_speculator_file_exact = False
+        self._detected_speculator_file = None
+        self._detected_speculator_file_exact = False
+        self._speculation_status = None
 
         env = os.environ.copy()
         if self.server.hf_token:
@@ -539,20 +958,36 @@ class LlamaCppServerBackend:
 
         self._client = httpx.Client(timeout=self.server.request_timeout_s)
         self._wait_until_healthy()
-        # Re-check buffered lines as well in case startup completed quickly.
-        tail_snapshot = list(self._log_tail)
-        eff, bs = parse_effective_draft_n_max(tail_snapshot, draft_n_max)
-        if bs is not None:
-            self._detected_block_size = bs
-        if self._effective_draft_n_max is None or eff < self._effective_draft_n_max:
-            self._effective_draft_n_max = eff
-        if draft_n_max > 0:
-            detected_file = parse_loaded_draft_file(
-                tail_snapshot,
-                spec_type=self.model.resolved_spec_type,
-            )
-            if detected_file and not self._detected_speculator_file_exact:
-                self._detected_speculator_file = detected_file
+        # Snapshot captured speculation/startup logs and verify activation & baseline isolation.
+        with self._log_lock:
+            spec_lines = list(self._spec_log_lines)
+            tail_snapshot = list(self._log_tail)
+            logs_seen = self._saw_startup_logs
+        combined_lines = list(dict.fromkeys([*spec_lines, *tail_snapshot]))
+        requested_spec_type = "none" if draft_n_max == 0 else self.model.resolved_spec_type
+        status = parse_speculation_logs(
+            combined_lines,
+            requested_spec_type=requested_spec_type,
+            requested_draft_n_max=draft_n_max,
+            startup_logs_observed=logs_seen,
+        )
+        self._speculation_status = status
+        if status.detected_block_size is not None:
+            self._detected_block_size = status.detected_block_size
+        self._effective_draft_n_max = status.effective_draft_n_max
+
+        if draft_n_max == 0:
+            if status.warnings:
+                details = "; ".join(status.warnings)
+                self.stop()
+                raise RuntimeError(
+                    f"Baseline isolation check failed for draft_n_max=0: {details}\n"
+                    f"Command: {' '.join(self._last_cmd)}"
+                )
+        else:
+            if status.loaded_draft_file and not self._detected_speculator_file_exact:
+                self._detected_speculator_file = status.loaded_draft_file
+
         self._sample_gpu_memory()
 
     def _wait_until_healthy(self) -> None:
@@ -602,12 +1037,15 @@ class LlamaCppServerBackend:
             "max_tokens": generation.max_tokens,
             "temperature": generation.temperature,
             "stream": False,
+            "cache_prompt": self.server.cache_prompt,
         }
         if generation.seed is not None:
             payload["seed"] = generation.seed
         if generation.extra_body:
             payload.update(generation.extra_body)
             payload["stream"] = False
+            if not self.server.cache_prompt:
+                payload["cache_prompt"] = False
 
         endpoint = f"{self.base_url}/v1/chat/completions"
         start = time.perf_counter()

@@ -289,6 +289,14 @@ class ServerConfig(BaseModel):
         description="Passed to --flash-attn ('on', 'off', 'auto', or None to omit).",
     )
     parallel: int = Field(default=1, ge=1)
+    cache_prompt: bool = Field(
+        default=False,
+        description=(
+            "Whether to allow llama-server prompt/KV caching across requests. "
+            "Disabled by default (--no-cache-prompt and cache_prompt=false per request) "
+            "to prevent unintended KV cache reuse between benchmark samples."
+        ),
+    )
     draft_n_min: int | None = Field(default=None, ge=0)
     draft_p_min: float | None = Field(default=None, ge=0.0, le=1.0)
     extra_args: list[str] = Field(

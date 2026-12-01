@@ -28,6 +28,7 @@ SAMPLES_FEATURES = Features(
         "spec_type": Value("string"),
         "draft_n_max": Value("int64"),
         "effective_draft_n_max": Value("int64"),
+        "silent_fallback": Value("bool"),
         "capability": Value("string"),
         "source_dataset": Value("string"),
         "sample_id": Value("string"),
@@ -36,6 +37,7 @@ SAMPLES_FEATURES = Features(
         "error": Value("string"),
         "finish_reason": Value("string"),
         "prompt_tokens": Value("int64"),
+        "cached_prompt_tokens": Value("int64"),
         "predicted_tokens": Value("int64"),
         "draft_n": Value("int64"),
         "draft_n_accepted": Value("int64"),
@@ -67,23 +69,31 @@ SUMMARY_FEATURES = Features(
         "speculator_is_quantized": Value("bool"),
         "speculator_mode": Value("string"),
         "spec_type": Value("string"),
+        "active_spec_type": Value("string"),
         "draft_n_max": Value("int64"),
         "effective_draft_n_max": Value("int64"),
+        "silent_fallback": Value("bool"),
+        "verification_warnings": Value("string"),
         "capability": Value("string"),
         "source_datasets": Value("string"),
         "samples_total": Value("int64"),
         "samples_ok": Value("int64"),
         "samples_failed": Value("int64"),
         "total_prompt_tokens": Value("int64"),
+        "total_cached_prompt_tokens": Value("int64"),
         "total_predicted_tokens": Value("int64"),
+        "total_predicted_ms": Value("float64"),
         "total_draft_n": Value("int64"),
         "total_draft_n_accepted": Value("int64"),
         "acceptance_rate": Value("float64"),
         "mean_sample_acceptance_rate": Value("float64"),
         "avg_prompt_per_second": Value("float64"),
         "avg_predicted_per_second": Value("float64"),
+        "mean_tps": Value("float64"),
+        "pooled_tps": Value("float64"),
         "avg_latency_s": Value("float64"),
         "speedup_vs_baseline": Value("float64"),
+        "pooled_speedup_vs_baseline": Value("float64"),
         "gpu_memory_peak_mib": Value("float64"),
         "speculator_extra_gpu_memory_mib": Value("float64"),
         "max_tokens": Value("int64"),
@@ -92,13 +102,28 @@ SUMMARY_FEATURES = Features(
 )
 
 
+def _normalize_rows(
+    rows: list[dict[str, Any]],
+    features: Features,
+) -> list[dict[str, Any]]:
+    """Ensure every row carries all schema keys (backfilling `None` for older Hub rows)."""
+    keys = tuple(features.keys())
+    return [{k: row.get(k) for k in keys} for row in rows]
+
+
 def build_datasets(
     summary_rows: list[dict[str, Any]],
     sample_rows: list[dict[str, Any]],
 ) -> tuple[Dataset, Dataset]:
     """Construct typed Hugging Face Datasets for `summary` and `samples` configs."""
-    summary_ds = Dataset.from_list(summary_rows, features=SUMMARY_FEATURES)
-    samples_ds = Dataset.from_list(sample_rows, features=SAMPLES_FEATURES)
+    summary_ds = Dataset.from_list(
+        _normalize_rows(summary_rows, SUMMARY_FEATURES),
+        features=SUMMARY_FEATURES,
+    )
+    samples_ds = Dataset.from_list(
+        _normalize_rows(sample_rows, SAMPLES_FEATURES),
+        features=SAMPLES_FEATURES,
+    )
     return summary_ds, samples_ds
 
 

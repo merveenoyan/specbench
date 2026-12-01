@@ -14,6 +14,7 @@ class CompletionTimings:
     predicted_n: int = 0
     draft_n: int = 0
     draft_n_accepted: int = 0
+    cache_n: int = 0
     prompt_ms: float | None = None
     predicted_ms: float | None = None
     prompt_per_second: float | None = None
@@ -24,6 +25,34 @@ class CompletionTimings:
         if self.draft_n <= 0:
             return None
         return self.draft_n_accepted / self.draft_n
+
+
+@dataclass
+class SpeculationStatus:
+    """Runtime verification report for a started backend sweep step."""
+
+    requested_spec_type: str
+    requested_draft_n_max: int
+    effective_draft_n_max: int
+    active_spec_types: list[str] = field(default_factory=list)
+    auto_detected_spec_type: str | None = None
+    loaded_draft_file: str | None = None
+    mtp_context_created: bool = False
+    detected_block_size: int | None = None
+    error_messages: list[str] = field(default_factory=list)
+    startup_logs_observed: bool = False
+    silent_fallback: bool = False
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def effective_spec_type(self) -> str:
+        if self.requested_draft_n_max == 0:
+            return "none"
+        if self.active_spec_types:
+            return ",".join(self.active_spec_types)
+        if self.silent_fallback:
+            return "none"
+        return self.requested_spec_type
 
 
 @dataclass
