@@ -15,7 +15,8 @@ from speculation_benchmark.suites.base import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_SUITES_DIR = REPO_ROOT / "suites"
+BUNDLED_SUITES_DIR = Path(__file__).resolve().parent / "bundled"
+DEFAULT_SUITES_DIR = (REPO_ROOT / "suites") if (REPO_ROOT / "suites").is_dir() else BUNDLED_SUITES_DIR
 
 
 @dataclass(frozen=True)

@@ -5,7 +5,7 @@ Benchmark **speculative decoding** in [`llama.cpp`](https://github.com/ggml-org/
 https://github.com/user-attachments/assets/771ae1b8-5b28-4af5-a71e-c80f75fcf209
 
 
-![Muse-Glimmer-30B speculative decoding benchmark dashboard](./assets/muse-glimmer-30b-dashboard.png)
+![Muse-Glimmer-30B speculative decoding benchmark dashboard](https://raw.githubusercontent.com/merveenoyan/specbench/main/assets/muse-glimmer-30b-dashboard.png)
 
 ## What It Measures
 
@@ -16,16 +16,35 @@ For every `(model, speculator, capability, draft_n_max)` run:
 - **Memory overhead** — peak GPU VRAM and extra memory added by the drafter (works on discrete NVIDIA GPUs and unified-memory systems like DGX Spark).
 - **Effective draft length & quant metadata** — tracks requested vs. clamped `effective_draft_n_max` (e.g., DFlash block size) plus target and drafter quantizations.
 
-## Setup
+## Installation
 
-Requires **`llama.cpp`** (`llama serve` or `llama-server` on `PATH`), **Python 3.11+**, and [`uv`](https://docs.astral.sh/uv/).
+Requires **`llama.cpp`** (`llama serve` or `llama-server` on `PATH`) and **Python 3.11+**.
+
+```bash
+# Install from PyPI (provides the `specbench` CLI)
+pip install specbench-cli
+
+# Or install globally with uv
+uv tool install specbench-cli
+
+# Or run without installing
+uvx --from specbench-cli specbench --help
+
+# Needed for gated models or pushing results to Hugging Face Hub
+hf auth login
+```
+
+<details>
+<summary>Install from source (for development)</summary>
 
 ```bash
 git clone https://github.com/merveenoyan/specbench.git
 cd specbench
 uv sync
-hf auth login  # needed for gated models or pushing results to the Hub
+uv run specbench --help
 ```
+
+</details>
 
 ## Quick Start
 
@@ -35,7 +54,7 @@ Modern `llama.cpp` automatically picks up `dflash-*`, `mtp-*`, `eagle3-*`, and `
 
 ```bash
 # 1) Benchmark Q4_K_M with its matched Q4_K_M DFlash drafter
-uv run specbench run \
+specbench run \
   -m meta-models/Muse-Glimmer-30B-GGUF:Q4_K_M \
   --spec-type draft-dflash \
   --suite coding,multimodal,knowledge_work \
@@ -44,7 +63,7 @@ uv run specbench run \
   --hf-dataset merve/drafter-bench
 
 # 2) Benchmark Q4_K_XL reusing the same Q4_K_M DFlash drafter from the repo
-uv run specbench run \
+specbench run \
   -m meta-models/Muse-Glimmer-30B-GGUF:Q4_K_XL \
   --spec-type draft-dflash \
   --suite coding,multimodal,knowledge_work \
@@ -58,7 +77,7 @@ uv run specbench run \
 ### Separate target & drafter repos
 
 ```bash
-uv run specbench run \
+specbench run \
   -m unsloth/Qwen3-32B-GGUF:Q4_K_M \
   -s unsloth/Qwen3-0.6B-GGUF:Q8_0 \
   --spec-type draft-simple \
@@ -69,7 +88,7 @@ uv run specbench run \
 ### YAML config
 
 ```bash
-uv run specbench run --config config.example.yaml
+specbench run --config config.example.yaml
 ```
 
 ## Prompt Suites
@@ -82,7 +101,7 @@ Select built-in suites with `--suite` (comma-separated or repeated; defaults to 
 | `multimodal` | [`MMMU/MMMU_Pro`](https://huggingface.co/datasets/MMMU/MMMU_Pro) | Image + question reasoning |
 | `knowledge_work` | [`ArtificialAnalysis/AA-Briefcase-Lite`](https://huggingface.co/datasets/ArtificialAnalysis/AA-Briefcase-Lite) | Long-context commercial due diligence |
 | `coding=preset:livecodebench` | [`livecodebench/code_generation_lite`](https://huggingface.co/datasets/livecodebench/code_generation_lite) | Competitive coding (v6) |
-| `coding=suites/coding_smoke.jsonl` | Local smoke suite | Fast offline check (`multimodal_smoke.jsonl` also included) |
+| `coding=preset:smoke-coding` | Bundled offline smoke suite | Fast offline check (`preset:smoke-multimodal` also included) |
 
 ### Bring your own dataset
 
@@ -90,20 +109,20 @@ Point `--suite` at **any Hugging Face dataset** or **local `.jsonl`/`.json` file
 
 ```bash
 # Zero-config HF dataset
-uv run specbench run -m <repo:quant> --suite math=hf:org/my-math-prompts
+specbench run -m <repo:quant> --suite math=hf:org/my-math-prompts
 
 # Optional overrides for multi-config datasets or custom columns
-uv run specbench run -m <repo:quant> \
+specbench run -m <repo:quant> \
   --suite math="hf:openai/gsm8k?config=main&split=test&prompt_column=question"
 
 # Local JSONL (supports optional "images": ["relative/path.png"])
-uv run specbench run -m <repo:quant> --suite coding=./my_prompts.jsonl
+specbench run -m <repo:quant> --suite coding=./my_prompts.jsonl
 ```
 
 Preview any suite before launching a server:
 
 ```bash
-uv run specbench inspect-suite preset:coding --capability coding --limit 5
+specbench inspect-suite preset:coding --capability coding --limit 5
 ```
 
 ## Draft Token Sweeps
@@ -133,8 +152,8 @@ When `llama.cpp` clamps a value, `specbench` logs a warning and records both `dr
 Generate the 2×2 dashboard (`dashboard.png`) plus standalone charts from a HF Hub dataset or local `results/<run_id>` folder:
 
 ```bash
-uv run specbench plot merve/drafter-bench --output-dir ./charts
-uv run specbench plot merve/drafter-bench --model Muse-Glimmer --theme light --format svg
+specbench plot merve/drafter-bench --output-dir ./charts
+specbench plot merve/drafter-bench --model Muse-Glimmer --theme light --format svg
 ```
 
 ## Cloud GPUs via Hugging Face Jobs
@@ -142,7 +161,7 @@ uv run specbench plot merve/drafter-bench --model Muse-Glimmer --theme light --f
 No local GPU (or want to compare L40S, A100, H200)? `specbench hf-job` runs the same benchmark on [Hugging Face Jobs](https://huggingface.co/docs/hub/en/jobs) using `ghcr.io/ggml-org/llama.cpp:server-cuda` and pushes results straight to your dataset:
 
 ```bash
-uv run specbench hf-job \
+specbench hf-job \
   --flavor l40sx1 \
   --timeout 2h \
   --detach \
@@ -177,7 +196,7 @@ samples = load_dataset("merve/drafter-bench", "samples", split="train")
 
 ## Custom `llama-server` & Tests
 
-Point to a custom `llama-server` binary with `--llama-cmd /path/to/llama-server`, list presets with `uv run specbench list-presets`, and run tests with:
+Point to a custom `llama-server` binary with `--llama-cmd /path/to/llama-server`, list presets with `specbench list-presets`, and run tests with:
 
 ```bash
 uv run pytest -v

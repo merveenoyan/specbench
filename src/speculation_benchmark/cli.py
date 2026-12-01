@@ -8,6 +8,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from speculation_benchmark import PACKAGE_NAME, __version__
 from speculation_benchmark.config import (
     DEFAULT_DRAFT_TOKENS,
     DRAFT_TOKEN_PRESETS,
@@ -37,6 +38,28 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"{PACKAGE_NAME} {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    version: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show package version and exit.",
+        ),
+    ] = None,
+) -> None:
+    """Speculative decoding benchmark CLI for llama.cpp."""
 
 
 def _parse_draft_tokens(raw: str) -> list[int]:

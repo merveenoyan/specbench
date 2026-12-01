@@ -152,3 +152,28 @@ def test_cli_hf_job_print_command() -> None:
     assert "hf jobs run" in result.output
     assert "ghcr.io/ggml-org/llama.cpp:server-cuda" in result.output
     assert "l40sx1" in result.output
+
+
+def test_hf_job_falls_back_to_pypi_package_when_installed_without_source_tree(tmp_path) -> None:
+    cfg = _sample_cfg()
+    cmd = build_hf_jobs_command(
+        cfg,
+        HFJobOptions(
+            flavor="l40sx1",
+            volumes=["hf://buckets/merve/bench:/artifacts"],
+            plot_dir="/artifacts/charts",
+        ),
+        repo_root=tmp_path,
+    )
+    assert not any(tok.startswith("SPECBENCH_BUNDLE_B64=") for tok in cmd)
+    script = cmd[-1]
+    assert "uvx --python 3.12 --from specbench-cli" in script
+    assert "specbench run" in script
+    assert "specbench plot" in script
+
+
+def test_cli_version_flag() -> None:
+    runner = CliRunner()
+    result = runner.invoke(app, ["--version"])
+    assert result.exit_code == 0, result.output
+    assert "specbench-cli" in result.output

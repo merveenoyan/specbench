@@ -11,6 +11,8 @@ import tarfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from importlib.metadata import PackageNotFoundError, version as pkg_version
+
 from rich.console import Console
 from rich.panel import Panel
 
@@ -20,6 +22,7 @@ DEFAULT_HF_JOBS_IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda"
 DEFAULT_HF_JOBS_FLAVOR = "l40sx1"
 DEFAULT_HF_JOBS_TIMEOUT = "2h"
 DEFAULT_REMOTE_LLAMA_CMD = "/app/llama-server"
+DEFAULT_PYPI_PACKAGE = "specbench-cli"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAX_INLINE_BUNDLE_B64_BYTES = 110_000  # stay safely under Linux MAX_ARG_STRLEN (128 KiB)
@@ -215,6 +218,31 @@ def resolve_hf_cli_binary() -> str:
     )
 
 
+def _has_local_source_tree(repo_root: Path | None = None) -> bool:
+    root = repo_root or REPO_ROOT
+    return all(
+        (root / rel).exists()
+        for rel in ("pyproject.toml", "README.md", Path("src") / "speculation_benchmark")
+    )
+
+
+def resolve_hf_job_package_source(
+    package_source: str | None,
+    *,
+    repo_root: Path | None = None,
+) -> str | None:
+    """Resolve the package source for HF Jobs: explicit override, local bundle (`None`), or installed PyPI version."""
+    if package_source:
+        return package_source
+    if _has_local_source_tree(repo_root=repo_root):
+        return None
+    try:
+        installed = pkg_version(DEFAULT_PYPI_PACKAGE)
+        return f"{DEFAULT_PYPI_PACKAGE}=={installed}"
+    except PackageNotFoundError:
+        return DEFAULT_PYPI_PACKAGE
+
+
 def build_hf_jobs_command(
     cfg: BenchmarkConfig,
     job: HFJobOptions,
@@ -225,6 +253,7 @@ def build_hf_jobs_command(
     """Build the complete `hf jobs run ...` command to execute `specbench` on a cloud GPU."""
     validate_hf_job_config(cfg, job)
 
+    resolved_pkg_source = resolve_hf_job_package_source(job.package_source, repo_root=repo_root)
     remote_args = build_remote_specbench_args(cfg, remote_llama_cmd=job.remote_llama_cmd)
     remote_args_str = shlex.join(remote_args)
 
@@ -235,8 +264,8 @@ def build_hf_jobs_command(
         if cfg.run_id:
             plot_cmd_parts.extend(["--run-ids", cfg.run_id])
         plot_args_str = shlex.join(plot_cmd_parts)
-        if job.package_source:
-            plot_snippet = f"\nuvx --python 3.12 --from {shlex.quote(job.package_source)} specbench {plot_args_str}"
+        if resolved_pkg_source:
+            plot_snippet = f"\nuvx --python 3.12 --from {shlex.quote(resolved_pkg_source)} specbench {plot_args_str}"
         else:
             plot_snippet = f"\nuv run --python 3.12 specbench {plot_args_str}"
 
@@ -278,10 +307,10 @@ def build_hf_jobs_command(
         "fi\n"
     )
 
-    if job.package_source:
+    if resolved_pkg_source:
         script = (
             uv_bootstrap
-            + f"uvx --python 3.12 --from {shlex.quote(job.package_source)} specbench {remote_args_str}"
+            + f"uvx --python 3.12 --from {shlex.quote(resolved_pkg_source)} specbench {remote_args_str}"
             + plot_snippet
         )
     else:
@@ -325,7 +354,8 @@ def submit_hf_job(
     hf_bin = "hf" if print_only else resolve_hf_cli_binary()
     cmd = build_hf_jobs_command(cfg, job, hf_bin=hf_bin, repo_root=repo_root)
 
-    pkg_desc = job.package_source or "inline local package bundle"
+    resolved_pkg_source = resolve_hf_job_package_source(job.package_source, repo_root=repo_root)
+    pkg_desc = resolved_pkg_source or "inline local package bundle"
     suites_desc = ", ".join(f"{s.capability} ({s.limit or 'all'})" for s in cfg.suites)
     summary_lines = [
         f"[bold]Model:[/bold]      {cfg.model.model_repo}  (spec_type={cfg.model.resolved_spec_type})",
