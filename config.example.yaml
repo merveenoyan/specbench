@@ -17,9 +17,11 @@ model:
   # Leave no_mmproj: false so llama serve auto-discovers mmproj for multimodal repos.
   no_mmproj: false
 
-# Preset name ('default'=[0,4,8,12], 'spec-only'=[4,8,12], 'fine'=[0,1,2,4,8,12,16])
-# or an explicit list of integers (include 0 for baseline speedup and extra GPU memory).
-draft_tokens: "default"
+# Leave null to auto-select a 4-value sweep from spec_type & model config
+# (e.g. DFlash block_size=16 -> [0,3,7,15], MTP -> [0,1,2,4], EAGLE-3/draft-simple -> [0,3,5,7], ngram-mod -> [0,16,32,64]),
+# or set an explicit list of non-negative integers (include 0 for baseline speedup and extra GPU memory):
+# draft_tokens: [0, 3, 5, 7]
+draft_tokens: null
 
 suites:
   - capability: coding

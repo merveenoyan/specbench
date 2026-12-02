@@ -461,19 +461,130 @@ def test_load_aa_briefcase_lite_expands_to_20_balanced_samples(
     assert [s.sample_id for s in samples_4] == ["W1-T1-C-01", "W1-T2-C-01", "W1-T3-C-01", "W1-T4-C-01"]
 
 
-def test_draft_token_presets() -> None:
+def test_draft_token_auto_and_explicit_parsing() -> None:
+    from pydantic import ValidationError
+    from speculation_benchmark.config import recommended_draft_tokens, resolve_draft_tokens
+
+    # Omitting draft_tokens defaults to None (auto-selected per spec_type & model config).
     default_cfg = BenchmarkConfig(model=ModelSpec(model_repo="org/m:Q4_K_M"))
-    assert default_cfg.draft_tokens == [0, 4, 8, 12]
+    assert default_cfg.draft_tokens is None
 
-    spec_only_cfg = BenchmarkConfig.model_validate(
-        {"model": {"model_repo": "org/m:Q4_K_M"}, "draft_tokens": "spec-only"}
+    # Explicit comma-separated ints and int lists work.
+    csv_cfg = BenchmarkConfig.model_validate(
+        {"model": {"model_repo": "org/m:Q4_K_M"}, "draft_tokens": "0,3,7,15"}
     )
-    assert spec_only_cfg.draft_tokens == [4, 8, 12]
+    assert csv_cfg.draft_tokens == [0, 3, 7, 15]
+    assert resolve_draft_tokens(None) is None
+    assert resolve_draft_tokens("   ") is None
+    assert resolve_draft_tokens([0, 3, 3, 7]) == [0, 3, 7]
 
-    fine_cfg = BenchmarkConfig.model_validate(
-        {"model": {"model_repo": "org/m:Q4_K_M"}, "draft_tokens": "fine"}
+    # Legacy string preset names are rejected cleanly.
+    for old_preset in ("default", "spec-only", "fine"):
+        with pytest.raises(ValidationError):
+            BenchmarkConfig.model_validate(
+                {"model": {"model_repo": "org/m:Q4_K_M"}, "draft_tokens": old_preset}
+            )
+
+    # Automatic 4-value sweeps per spec_type & model metadata.
+    assert recommended_draft_tokens("draft-dflash") == [0, 3, 7, 15]
+    assert recommended_draft_tokens("draft-dflash", block_size=16) == [0, 3, 7, 15]
+    assert recommended_draft_tokens("draft-dflash2", block_size=8) == [0, 3, 5, 7]
+    assert recommended_draft_tokens("draft-dflash", block_size=32) == [0, 7, 15, 31]
+    assert recommended_draft_tokens("draft-dflash", block_size=4) == [0, 1, 2, 3]
+    assert recommended_draft_tokens("draft-dflash", block_size=2) == [0, 1]
+    assert recommended_draft_tokens("draft-mtp") == [0, 1, 2, 4]
+    assert recommended_draft_tokens("draft-mtp", n_mtp_layers=3, chained_mtp=True) == [0, 1, 2, 3]
+    assert recommended_draft_tokens("draft-mtp", n_mtp_layers=2, chained_mtp=True) == [0, 1, 2]
+    assert recommended_draft_tokens("draft-eagle3") == [0, 3, 5, 7]
+    assert recommended_draft_tokens("draft-simple") == [0, 3, 5, 7]
+    assert recommended_draft_tokens("draft-dspark") == [0, 3, 5, 7]
+    assert recommended_draft_tokens("ngram-mod") == [0, 16, 32, 64]
+    assert recommended_draft_tokens("ngram-simple") == [0, 16, 32, 64]
+    assert recommended_draft_tokens("ngram-cache") == [0, 8]
+    assert recommended_draft_tokens("draft-dflash,ngram-mod", block_size=8) == [0, 3, 5, 7]
+    assert recommended_draft_tokens("none,draft-mtp") == [0, 1, 2, 4]
+
+
+def test_runner_auto_sweep_adapts_from_runtime_block_size(tmp_path: Path) -> None:
+    coding_path, _ = _make_local_suites(tmp_path)
+
+    # DFlash with runtime-detected block_size=8 adapts initial [0, 3, 7, 15] -> [0, 3, 5, 7].
+    cfg_bs8 = BenchmarkConfig(
+        run_id="auto-dflash-bs8",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash"),
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out_bs8", dry_run=True),
     )
-    assert fine_cfg.draft_tokens == [0, 1, 2, 4, 8, 12, 16]
+    assert cfg_bs8.draft_tokens is None
+    backend_bs8 = FakeSpeculationBackend(
+        max_effective_draft=7,
+        spec_status_override=SpeculationStatus(
+            requested_spec_type="draft-dflash",
+            requested_draft_n_max=3,
+            active_spec_types=["draft-dflash"],
+            effective_draft_n_max=3,
+            detected_block_size=8,
+        ),
+    )
+    res_bs8 = run_benchmark(cfg_bs8, backend=backend_bs8, console=Console(quiet=True))
+    assert backend_bs8.started_draft_ns == [0, 3, 5, 7]
+    saved_cfg = json.loads((res_bs8.output_dir / "config.json").read_text(encoding="utf-8"))
+    assert saved_cfg["draft_tokens"] == [0, 3, 5, 7]
+
+    # DFlash with runtime-detected block_size=32 adapts remaining steps to hit 31 in 4 total steps.
+    cfg_bs32 = BenchmarkConfig(
+        run_id="auto-dflash-bs32",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash"),
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out_bs32", dry_run=True),
+    )
+    backend_bs32 = FakeSpeculationBackend(
+        spec_status_override=SpeculationStatus(
+            requested_spec_type="draft-dflash",
+            requested_draft_n_max=3,
+            active_spec_types=["draft-dflash"],
+            effective_draft_n_max=3,
+            detected_block_size=32,
+        ),
+    )
+    run_benchmark(cfg_bs32, backend=backend_bs32, console=Console(quiet=True))
+    assert backend_bs32.started_draft_ns == [0, 3, 15, 31]
+
+    # EAGLE-3 auto-selects [0, 3, 5, 7] (within MMVQ_MAX_BATCH_SIZE=8).
+    cfg_eagle = BenchmarkConfig(
+        run_id="auto-eagle3",
+        model=ModelSpec(
+            model_repo="org/target:Q4_K_M",
+            speculator_repo="org/eagle3:BF16",
+            spec_type="draft-eagle3",
+        ),
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out_eagle", dry_run=True),
+    )
+    backend_eagle = FakeSpeculationBackend()
+    run_benchmark(cfg_eagle, backend=backend_eagle, console=Console(quiet=True))
+    assert backend_eagle.started_draft_ns == [0, 3, 5, 7]
+
+    # Explicit draft_tokens override is respected verbatim even if runtime reports block_size=8.
+    cfg_explicit = BenchmarkConfig(
+        run_id="explicit-override",
+        model=ModelSpec(model_repo="org/target:Q4_K_M", spec_type="draft-dflash"),
+        draft_tokens=[0, 4, 8],
+        suites=[SuiteSpec(capability="coding", source=str(coding_path), limit=1)],
+        output=OutputConfig(output_dir=tmp_path / "out_explicit", dry_run=True),
+    )
+    backend_explicit = FakeSpeculationBackend(
+        max_effective_draft=7,
+        spec_status_override=SpeculationStatus(
+            requested_spec_type="draft-dflash",
+            requested_draft_n_max=4,
+            active_spec_types=["draft-dflash"],
+            effective_draft_n_max=4,
+            detected_block_size=8,
+        ),
+    )
+    run_benchmark(cfg_explicit, backend=backend_explicit, console=Console(quiet=True))
+    assert backend_explicit.started_draft_ns == [0, 4, 8]
 
 
 def test_runner_records_clamped_effective_draft_n_max(tmp_path: Path) -> None:
@@ -577,6 +688,7 @@ def test_cli_suite_parsing_and_defaults() -> None:
     assert cli_cfg.output.hf_dataset_repo is None
     assert cli_cfg.output.should_publish_to_hub is False
     assert cli_cfg.generation.max_tokens == 2048
+    assert cli_cfg.draft_tokens is None
 
     opt_in_cfg = _build_benchmark_config(
         config_file=None,

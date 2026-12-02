@@ -61,6 +61,8 @@ class GGUFQuantInfo:
     mtp_quant: str | None = None
     mtp_is_quantized: bool | None = None
     header_tensor_mismatch: bool = False
+    dflash_block_size: int | None = None
+    nextn_predict_layers: int | None = None
 
 
 @dataclass
@@ -77,6 +79,8 @@ class LoadedModelQuantInfo:
     tensor_types: dict[str, int] = field(default_factory=dict)
     mtp_tensor_types: dict[str, int] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    dflash_block_size: int | None = None
+    nextn_predict_layers: int | None = None
 
 
 @dataclass
@@ -219,6 +223,18 @@ def _inspect_gguf_cached(
         quantization_version = _field_int(reader, gguf.Keys.General.QUANTIZATION_VERSION)
         split_count_val = _field_int(reader, gguf.Keys.Split.LLM_KV_SPLIT_COUNT)
         split_count = split_count_val if split_count_val is not None and split_count_val >= 1 else 1
+        dflash_block_size = _field_int(reader, "dflash.block_size")
+        if dflash_block_size is None and architecture:
+            dflash_block_size = _field_int(reader, f"{architecture}.block_size")
+        if dflash_block_size is not None and dflash_block_size <= 0:
+            dflash_block_size = None
+        nextn_predict_layers = (
+            _field_int(reader, f"{architecture}.nextn_predict_layers")
+            if architecture
+            else None
+        )
+        if nextn_predict_layers is not None and nextn_predict_layers <= 0:
+            nextn_predict_layers = None
 
         weight_tensor_types: dict[str, int] = {}
         weight_tensor_elements: dict[str, int] = {}
@@ -301,6 +317,8 @@ def _inspect_gguf_cached(
         mtp_quant=mtp_quant,
         mtp_is_quantized=mtp_is_quantized,
         header_tensor_mismatch=header_tensor_mismatch,
+        dflash_block_size=dflash_block_size,
+        nextn_predict_layers=nextn_predict_layers,
     )
 
 

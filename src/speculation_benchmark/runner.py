@@ -16,11 +16,13 @@ from speculation_benchmark.backends.llamacpp import (
     LlamaCppServerBackend,
     detect_hardware_tag,
     discover_hf_sidecar_file,
+    discover_local_speculator_model_config,
 )
 from speculation_benchmark.config import (
     BenchmarkConfig,
     GenerationConfig,
     extract_quant_label,
+    recommended_draft_tokens,
 )
 from speculation_benchmark.quant import (
     LoadedModelQuantInfo,
@@ -794,6 +796,23 @@ def render_summary_table(summary_rows: list[dict[str, Any]], console: Console) -
     console.print(table)
 
 
+def _adapt_remaining_auto_sweep(
+    *,
+    refined_plan: list[int],
+    executed: list[int],
+    executed_effective: set[int],
+) -> list[int]:
+    """Compute remaining draft-token sweep points after runtime model config is discovered."""
+    remaining = [
+        n for n in refined_plan if n not in executed and n not in executed_effective
+    ]
+    max_remaining = max(0, len(refined_plan) - len(executed))
+    if len(remaining) > max_remaining:
+        # Preserve the upper end of the sweep (including max block_size - 1 / n_mtp_layers).
+        remaining = remaining[-max_remaining:] if max_remaining > 0 else []
+    return remaining
+
+
 def run_benchmark(
     config: BenchmarkConfig,
     *,
@@ -833,6 +852,9 @@ def run_benchmark(
     detected_speculator_file: str | None = None
     verified_target_q_info: LoadedModelQuantInfo | None = None
     verified_draft_q_info: LoadedModelQuantInfo | None = None
+    pre_block_size: int | None = None
+    pre_n_mtp_layers: int | None = None
+    pre_chained_mtp = False
     if owns_backend:
         detected_speculator_file = discover_hf_sidecar_file(
             config.model,
@@ -845,6 +867,42 @@ def run_benchmark(
                 f"[dim]Auto-discovered speculator sidecar:[/dim] {detected_speculator_file}"
                 + (f" (quant={pre_quant})" if pre_quant else "")
             )
+        if config.draft_tokens is None:
+            pre_block_size, pre_n_mtp_layers, pre_chained_mtp = (
+                discover_local_speculator_model_config(
+                    config.model,
+                    detected_speculator_file=detected_speculator_file,
+                )
+            )
+
+    auto_sweep = config.draft_tokens is None
+    if auto_sweep:
+        pending_draft_tokens = recommended_draft_tokens(
+            config.model.resolved_spec_type,
+            block_size=pre_block_size,
+            n_mtp_layers=pre_n_mtp_layers,
+            chained_mtp=pre_chained_mtp,
+        )
+        auto_refined = pre_block_size is not None or (
+            pre_chained_mtp and pre_n_mtp_layers is not None
+        )
+        detail_parts: list[str] = []
+        if pre_block_size is not None:
+            detail_parts.append(f"block_size={pre_block_size}")
+        if pre_chained_mtp and pre_n_mtp_layers is not None:
+            detail_parts.append(f"n_mtp_layers={pre_n_mtp_layers}")
+        detail_str = f" ({', '.join(detail_parts)})" if detail_parts else ""
+        console.print(
+            f"[dim]Auto draft-token sweep for {config.model.resolved_spec_type}{detail_str}:[/dim] "
+            f"{pending_draft_tokens}"
+        )
+    else:
+        assert config.draft_tokens is not None
+        pending_draft_tokens = list(config.draft_tokens)
+        auto_refined = True
+
+    executed_draft_tokens: list[int] = []
+    executed_effective_tokens: set[int] = set()
 
     meta = backend.runtime_metadata()
     llama_version = str(meta.get("llama_version") or "")
@@ -854,7 +912,8 @@ def run_benchmark(
     outputs_by_key: dict[tuple[str, int, str], str] = {}
 
     try:
-        for draft_n_max in config.draft_tokens:
+        while pending_draft_tokens:
+            draft_n_max = pending_draft_tokens.pop(0)
             spec_type = "none" if draft_n_max == 0 else config.model.resolved_spec_type
             console.print(
                 f"\n[bold]Starting sweep step:[/bold] draft_n_max={draft_n_max} "
@@ -1157,11 +1216,78 @@ def run_benchmark(
                         f"  [yellow]Output consistency warning:[/yellow] capability={srow['capability']} "
                         f"at draft_n_max={draft_n_max}: {srow['verification_warnings']}"
                     )
+            executed_draft_tokens.append(draft_n_max)
+            executed_effective_tokens.add(effective_draft_n)
+
+            if auto_sweep and not auto_refined and draft_n_max > 0:
+                runtime_block_size = (
+                    spec_status.detected_block_size
+                    if spec_status is not None and spec_status.detected_block_size is not None
+                    else (
+                        verified_draft_q_info.dflash_block_size
+                        if verified_draft_q_info is not None
+                        else None
+                    )
+                )
+                runtime_n_mtp_layers = (
+                    verified_draft_q_info.nextn_predict_layers
+                    if verified_draft_q_info is not None
+                    and verified_draft_q_info.nextn_predict_layers is not None
+                    else (
+                        verified_target_q_info.nextn_predict_layers
+                        if verified_target_q_info is not None
+                        else None
+                    )
+                )
+                has_separate_draft = bool(
+                    (spec_status is not None and spec_status.loaded_draft_path)
+                    or (
+                        verified_draft_q_info is not None
+                        and verified_draft_q_info.source not in (None, "target_gguf_mtp", "target_gguf", "target_props", "target_props+gguf", "target_runtime")
+                    )
+                )
+                runtime_chained_mtp = bool(
+                    has_separate_draft
+                    and runtime_n_mtp_layers is not None
+                    and runtime_n_mtp_layers > 1
+                )
+                if runtime_block_size is not None or runtime_chained_mtp:
+                    refined_plan = recommended_draft_tokens(
+                        config.model.resolved_spec_type,
+                        block_size=runtime_block_size,
+                        n_mtp_layers=runtime_n_mtp_layers,
+                        chained_mtp=runtime_chained_mtp,
+                    )
+                    new_pending = _adapt_remaining_auto_sweep(
+                        refined_plan=refined_plan,
+                        executed=executed_draft_tokens,
+                        executed_effective=executed_effective_tokens,
+                    )
+                    if new_pending != pending_draft_tokens:
+                        reason = (
+                            f"block_size={runtime_block_size}"
+                            if runtime_block_size is not None
+                            else f"n_mtp_layers={runtime_n_mtp_layers}"
+                        )
+                        console.print(
+                            f"  [dim]Adapted auto sweep for {reason}:[/dim] "
+                            f"remaining steps {new_pending}"
+                        )
+                        pending_draft_tokens = new_pending
+                    auto_refined = True
+
+            checkpoint_config = (
+                config.model_copy(
+                    update={"draft_tokens": [*executed_draft_tokens, *pending_draft_tokens]}
+                )
+                if auto_sweep
+                else config
+            )
             _write_checkpoint(
                 run_dir,
                 all_summary_rows,
                 all_sample_rows,
-                config,
+                checkpoint_config,
                 output_diffs=output_diffs,
             )
             if on_step_complete is not None:

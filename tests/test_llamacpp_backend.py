@@ -120,11 +120,23 @@ def test_command_ngram_mod_uses_ngram_flag() -> None:
     model = ModelSpec(model_repo="org/target:Q4_K_M", spec_type="ngram-mod")
     server = ServerConfig()
 
+    # For draft_n_max < 48, specbench auto-lowers --spec-ngram-mod-n-min so llama.cpp's default 48 doesn't discard drafts.
     cmd = build_llama_serve_command(model, server, draft_n_max=32, port=8095)
-
     assert cmd[cmd.index("--spec-type") + 1] == "ngram-mod"
     assert cmd[cmd.index("--spec-ngram-mod-n-max") + 1] == "32"
+    assert cmd[cmd.index("--spec-ngram-mod-n-min") + 1] == "16"
     assert "--spec-draft-n-max" not in cmd
+
+    # For draft_n_max >= 48, llama.cpp's default n_min (48) works as-is.
+    cmd_large = build_llama_serve_command(model, server, draft_n_max=64, port=8095)
+    assert cmd_large[cmd_large.index("--spec-ngram-mod-n-max") + 1] == "64"
+    assert "--spec-ngram-mod-n-min" not in cmd_large
+
+    # Explicit user --spec-ngram-mod-n-min in extra_args is never overridden.
+    server_custom = ServerConfig(extra_args=["--spec-ngram-mod-n-min", "8"])
+    cmd_custom = build_llama_serve_command(model, server_custom, draft_n_max=16, port=8095)
+    assert cmd_custom.count("--spec-ngram-mod-n-min") == 1
+    assert cmd_custom[cmd_custom.index("--spec-ngram-mod-n-min") + 1] == "8"
 
 
 def test_parse_llama_completion_timings() -> None:
@@ -545,6 +557,7 @@ def _write_minimal_gguf(
     architecture: str = "qwen3",
     file_type: int | None = 15,
     tensors: list[tuple[str, tuple[int, ...], int]] | None = None,
+    extra_uint32: dict[str, int] | None = None,
 ) -> None:
     """Write a minimal spec-compliant GGUF file using `gguf.GGUFWriter`."""
     import gguf
@@ -553,6 +566,8 @@ def _write_minimal_gguf(
     writer = gguf.GGUFWriter(str(path), architecture)
     if file_type is not None:
         writer.add_file_type(gguf.LlamaFileType(file_type))
+    for key, val in (extra_uint32 or {}).items():
+        writer.add_uint32(key, int(val))
 
     # Each entry is (name, dims_in_elements, ggml_type_id); block-aligned dims for quantized types.
     tensor_list = tensors or [
@@ -826,6 +841,56 @@ def test_backend_probes_props_and_models_fallback(tmp_path: Any) -> None:
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_gguf_speculator_metadata_and_local_discovery(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from speculation_benchmark.backends.llamacpp import discover_local_speculator_model_config
+    from speculation_benchmark.quant import inspect_gguf_file
+
+    # DFlash draft GGUF carrying dflash.block_size=8.
+    dflash_dir = tmp_path / "llama_cache"
+    dflash_dir.mkdir()
+    dflash_path = dflash_dir / "org_repo_dflash-Model-Q4_K_M.gguf"
+    _write_minimal_gguf(
+        dflash_path,
+        architecture="qwen3",
+        file_type=15,
+        extra_uint32={"dflash.block_size": 8},
+    )
+    info = inspect_gguf_file(dflash_path)
+    assert info is not None
+    assert info.dflash_block_size == 8
+
+    monkeypatch.setenv("LLAMA_CACHE", str(dflash_dir))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty_hf_cache"))
+    dflash_model = ModelSpec(model_repo="org/repo:Q4_K_M", spec_type="draft-dflash")
+    bs, n_mtp, chained = discover_local_speculator_model_config(
+        dflash_model,
+        detected_speculator_file="dflash-Model-Q4_K_M.gguf",
+    )
+    assert (bs, n_mtp, chained) == (8, None, False)
+
+    # Separate multi-head MTP draft GGUF in HF Hub cache carrying qwen3.nextn_predict_layers=3.
+    hf_cache = tmp_path / "hf_cache"
+    snap = hf_cache / "models--org--draft-mtp" / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    mtp_path = snap / "mtp-head-Q8_0.gguf"
+    _write_minimal_gguf(
+        mtp_path,
+        architecture="qwen3",
+        file_type=7,
+        extra_uint32={"qwen3.nextn_predict_layers": 3},
+    )
+    monkeypatch.setenv("HF_HUB_CACHE", str(hf_cache))
+    mtp_model = ModelSpec(
+        model_repo="org/target:Q4_K_M",
+        speculator_repo="org/draft-mtp:Q8_0",
+        speculator_file="mtp-head-Q8_0.gguf",
+        spec_type="draft-mtp",
+    )
+    bs2, n_mtp2, chained2 = discover_local_speculator_model_config(mtp_model)
+    assert (bs2, n_mtp2, chained2) == (None, 3, True)
+
 
 
 

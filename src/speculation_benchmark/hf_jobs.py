@@ -25,7 +25,7 @@ DEFAULT_REMOTE_LLAMA_CMD = "/app/llama-server"
 DEFAULT_PYPI_PACKAGE = "specbench-cli"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MAX_INLINE_BUNDLE_B64_BYTES = 110_000  # stay safely under Linux MAX_ARG_STRLEN (128 KiB)
+MAX_INLINE_BUNDLE_B64_BYTES = 120_000  # stay safely under Linux MAX_ARG_STRLEN (131,072 bytes / 128 KiB)
 
 
 @dataclass
@@ -130,7 +130,8 @@ def build_remote_specbench_args(
     if cfg.model.no_mmproj:
         args.append("--no-mmproj")
 
-    args.extend(["--draft-tokens", ",".join(str(x) for x in cfg.draft_tokens)])
+    if cfg.draft_tokens is not None:
+        args.extend(["--draft-tokens", ",".join(str(x) for x in cfg.draft_tokens)])
 
     for s in cfg.suites:
         args.extend(["--suite", f"{s.capability}={s.source}"])
@@ -182,12 +183,17 @@ def bundle_local_package(repo_root: Path | None = None) -> str:
         parts = Path(info.name).parts
         if "__pycache__" in parts or info.name.endswith((".pyc", ".pyo")):
             return None
+        info.uid = 0
+        info.gid = 0
+        info.uname = ""
+        info.gname = ""
+        info.mtime = 0
         return info
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=9) as tf:
-        tf.add(root / "pyproject.toml", arcname="pyproject.toml")
-        tf.add(root / "README.md", arcname="README.md")
+        tf.add(root / "pyproject.toml", arcname="pyproject.toml", filter=_tar_filter)
+        tf.add(root / "README.md", arcname="README.md", filter=_tar_filter)
         tf.add(root / "src" / "speculation_benchmark", arcname="src/speculation_benchmark", filter=_tar_filter)
         suites_dir = root / "suites"
         if suites_dir.is_dir():
@@ -365,12 +371,17 @@ def submit_hf_job(
         hf_dataset_desc = f"{cfg.output.hf_dataset_repo} (dry-run; skipped)"
     else:
         hf_dataset_desc = "(none / local only)"
+    draft_desc = (
+        str(cfg.draft_tokens)
+        if cfg.draft_tokens is not None
+        else "auto (from spec_type & model config)"
+    )
     summary_lines = [
         f"[bold]Model:[/bold]      {cfg.model.model_repo}  (spec_type={cfg.model.resolved_spec_type})",
         f"[bold]Flavor:[/bold]     {job.flavor}   [bold]Timeout:[/bold] {job.timeout}   [bold]Detach:[/bold] {job.detach}",
         f"[bold]Image:[/bold]      {job.image}",
         f"[bold]Package:[/bold]    {pkg_desc}",
-        f"[bold]Draft N:[/bold]    {cfg.draft_tokens}",
+        f"[bold]Draft N:[/bold]    {draft_desc}",
         f"[bold]Suites:[/bold]     {suites_desc}",
         f"[bold]HF Dataset:[/bold] {hf_dataset_desc}",
     ]

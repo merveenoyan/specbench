@@ -52,6 +52,13 @@ def test_build_remote_specbench_args() -> None:
     assert "--overwrite" in args
     assert "--run-id" in args and "muse-glimmer-cloud-test" in args
 
+    # When draft_tokens is None (auto), --draft-tokens is omitted so the remote Job auto-selects from model config.
+    auto_cfg = _sample_cfg(hf_dataset_repo="merve/drafter-bench").model_copy(
+        update={"draft_tokens": None}
+    )
+    auto_args = build_remote_specbench_args(auto_cfg)
+    assert "--draft-tokens" not in auto_args
+
 
 def test_build_hf_jobs_command_with_package_source() -> None:
     cfg = _sample_cfg(hf_dataset_repo="merve/drafter-bench")
@@ -161,6 +168,8 @@ def test_cli_hf_job_print_command() -> None:
     assert "hf jobs run" in result.output
     assert "ghcr.io/ggml-org/llama.cpp:server-cuda" in result.output
     assert "l40sx1" in result.output
+    assert "auto (from spec_type & model config)" in result.output
+    assert "--draft-tokens" not in result.output
 
 
 def test_hf_job_falls_back_to_pypi_package_when_installed_without_source_tree(tmp_path) -> None:
@@ -195,3 +204,4 @@ def test_config_example_yaml_loads_with_opt_in_hub_publishing() -> None:
     cfg = BenchmarkConfig.from_yaml(example_path)
     assert cfg.output.hf_dataset_repo is None
     assert cfg.output.should_publish_to_hub is False
+    assert cfg.draft_tokens is None

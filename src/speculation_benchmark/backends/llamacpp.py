@@ -575,6 +575,8 @@ def verify_loaded_quantizations(
             tensor_types=dict(target_gguf.weight_tensor_types) if target_gguf is not None else {},
             mtp_tensor_types=dict(target_gguf.mtp_tensor_types) if target_gguf is not None else {},
             warnings=target_warnings,
+            dflash_block_size=target_gguf.dflash_block_size if target_gguf is not None else None,
+            nextn_predict_layers=target_gguf.nextn_predict_layers if target_gguf is not None else None,
         )
 
     draft_info: LoadedModelQuantInfo | None = None
@@ -638,6 +640,8 @@ def verify_loaded_quantizations(
                 gguf_file_type=draft_gguf.file_type_label if draft_gguf is not None else None,
                 tensor_types=dict(draft_gguf.weight_tensor_types) if draft_gguf is not None else {},
                 warnings=draft_warnings,
+                dflash_block_size=draft_gguf.dflash_block_size if draft_gguf is not None else None,
+                nextn_predict_layers=draft_gguf.nextn_predict_layers if draft_gguf is not None else None,
             )
         elif mtp_context_created or (has_draft_type and "draft-mtp" in spec_types):
             # In-file bundled MTP runs against the target model GGUF; inspect MTP tensors if present.
@@ -651,6 +655,7 @@ def verify_loaded_quantizations(
                     gguf_file_type=target_gguf.file_type_label,
                     tensor_types=dict(target_gguf.mtp_tensor_types),
                     mtp_tensor_types=dict(target_gguf.mtp_tensor_types),
+                    nextn_predict_layers=target_gguf.nextn_predict_layers,
                 )
             elif target_info is not None and target_info.verified_quant:
                 draft_info = LoadedModelQuantInfo(
@@ -662,23 +667,40 @@ def verify_loaded_quantizations(
                     gguf_file_type=target_info.gguf_file_type,
                     props_ftype=target_info.props_ftype,
                     tensor_types=dict(target_info.tensor_types),
+                    nextn_predict_layers=target_info.nextn_predict_layers,
                 )
 
     return target_info, draft_info
 
 
-def _list_local_hf_cache_files(repo_id: str) -> list[str]:
-    """List filenames from the most recent local HF Hub snapshot for `repo_id`, if cached."""
+def _latest_local_hf_snapshot_dir(repo_id: str) -> Path | None:
+    """Return the most recent local HF Hub snapshot directory for `repo_id`, if cached."""
     try:
-        from huggingface_hub.constants import HF_HUB_CACHE
+        env_cache = os.environ.get("HF_HUB_CACHE")
+        if env_cache:
+            cache_root = Path(env_cache).expanduser()
+        else:
+            from huggingface_hub.constants import HF_HUB_CACHE
 
-        repo_dir = Path(HF_HUB_CACHE) / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+            cache_root = Path(HF_HUB_CACHE)
+        base_repo = repo_id.rsplit(":", 1)[0] if ":" in repo_id else repo_id
+        repo_dir = cache_root / f"models--{base_repo.replace('/', '--')}" / "snapshots"
         if not repo_dir.is_dir():
-            return []
+            return None
         snapshots = [p for p in repo_dir.iterdir() if p.is_dir()]
         if not snapshots:
-            return []
-        latest = max(snapshots, key=lambda p: p.stat().st_mtime)
+            return None
+        return max(snapshots, key=lambda p: p.stat().st_mtime)
+    except Exception:
+        return None
+
+
+def _list_local_hf_cache_files(repo_id: str) -> list[str]:
+    """List filenames from the most recent local HF Hub snapshot for `repo_id`, if cached."""
+    latest = _latest_local_hf_snapshot_dir(repo_id)
+    if latest is None:
+        return []
+    try:
         return [
             str(p.relative_to(latest))
             for p in latest.rglob("*.gguf")
@@ -686,6 +708,135 @@ def _list_local_hf_cache_files(repo_id: str) -> list[str]:
         ]
     except Exception:
         return []
+
+
+def _llama_cache_dir() -> Path:
+    """Return llama.cpp's local model cache directory (`LLAMA_CACHE` or `~/.cache/llama.cpp`)."""
+    env_dir = os.environ.get("LLAMA_CACHE")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "llama.cpp"
+    return Path.home() / ".cache" / "llama.cpp"
+
+
+def discover_local_speculator_model_config(
+    model: ModelSpec,
+    detected_speculator_file: str | None = None,
+) -> tuple[int | None, int | None, bool]:
+    """Inspect already-cached local GGUF headers for `(block_size, n_mtp_layers, chained_mtp)`.
+
+    Checks direct file paths, `llama.cpp`'s cache (`LLAMA_CACHE` / `~/.cache/llama.cpp`), and
+    the local Hugging Face Hub cache (`HF_HUB_CACHE`). Purely local (zero network calls).
+    Returns `(None, None, False)` if the drafter GGUF is not yet cached locally.
+    """
+    candidates: list[Path] = []
+    if model.speculator_file:
+        direct = Path(model.speculator_file).expanduser()
+        if direct.is_file():
+            candidates.append(direct)
+
+    spec_repo = model.speculator_repo or model.model_repo_base
+    spec_repo_base = spec_repo.split(":", 1)[0].strip()
+    llama_prefix = spec_repo_base.replace("/", "_") + "_"
+    llama_cache = _llama_cache_dir()
+    if llama_cache.is_dir():
+        for fname in (model.speculator_file, detected_speculator_file):
+            if not fname:
+                continue
+            flat_name = llama_prefix + fname.replace("/", "_")
+            flat_path = llama_cache / flat_name
+            if flat_path.is_file():
+                candidates.append(flat_path)
+            base_path = llama_cache / Path(fname).name
+            if base_path.is_file():
+                candidates.append(base_path)
+        if not candidates:
+            matching_rel: list[str] = []
+            by_rel: dict[str, Path] = {}
+            for p in sorted(llama_cache.glob(f"{llama_prefix}*.gguf")):
+                if p.is_file():
+                    rel = p.name[len(llama_prefix):]
+                    matching_rel.append(rel)
+                    by_rel[rel] = p
+            if matching_rel:
+                if model.speculator_repo:
+                    wanted_q = model.resolved_speculator_quant
+                    picked = None
+                    if wanted_q:
+                        for rf in matching_rel:
+                            if wanted_q.upper() in rf.upper():
+                                picked = rf
+                                break
+                    picked = picked or matching_rel[0]
+                    candidates.append(by_rel[picked])
+                else:
+                    sidecar = select_hf_sidecar_file(
+                        matching_rel,
+                        spec_type=model.resolved_spec_type,
+                        preferred_quant=model.resolved_model_quant,
+                    )
+                    if sidecar and sidecar in by_rel:
+                        candidates.append(by_rel[sidecar])
+
+    snapshot = _latest_local_hf_snapshot_dir(spec_repo)
+    if snapshot is not None:
+        if model.speculator_file:
+            p = snapshot / model.speculator_file
+            if p.is_file():
+                candidates.append(p)
+        if detected_speculator_file:
+            p = snapshot / detected_speculator_file
+            if p.is_file():
+                candidates.append(p)
+        if not candidates:
+            rel_files = _list_local_hf_cache_files(spec_repo)
+            if model.speculator_repo:
+                # Separate drafter repo: match preferred quant or first GGUF
+                wanted_q = model.resolved_speculator_quant
+                matched_rel: str | None = None
+                if wanted_q:
+                    for rf in sorted(rel_files):
+                        if wanted_q.upper() in Path(rf).name.upper():
+                            matched_rel = rf
+                            break
+                if matched_rel is None and rel_files:
+                    matched_rel = sorted(rel_files)[0]
+                if matched_rel:
+                    candidates.append(snapshot / matched_rel)
+            else:
+                sidecar = select_hf_sidecar_file(
+                    rel_files,
+                    spec_type=model.resolved_spec_type,
+                    preferred_quant=model.resolved_model_quant,
+                )
+                if sidecar:
+                    candidates.append(snapshot / sidecar)
+
+    seen: set[Path] = set()
+    for path in candidates:
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        info = inspect_gguf_file(path)
+        if info is None:
+            continue
+        is_separate_draft = bool(
+            model.speculator_repo
+            or model.speculator_file
+            or detected_speculator_file
+            or _is_non_target_gguf_name(path.name)
+        )
+        chained_mtp = bool(
+            is_separate_draft
+            and info.nextn_predict_layers is not None
+            and info.nextn_predict_layers > 1
+        )
+        if info.dflash_block_size is not None or info.nextn_predict_layers is not None:
+            return info.dflash_block_size, info.nextn_predict_layers, chained_mtp
+
+    return None, None, False
 
 
 def discover_hf_sidecar_file(
@@ -957,6 +1108,16 @@ def detect_llama_version(llama_cmd: list[str]) -> str | None:
     return None
 
 
+def _has_cli_flag(extra_args: list[str], flag_name: str) -> bool:
+    """Return True if `flag_name` (as `--flag` or `--flag=val`) is already present in `extra_args`."""
+    target = flag_name.lower()
+    for tok in extra_args:
+        flag, _, _ = tok.partition("=")
+        if flag.lower() == target:
+            return True
+    return False
+
+
 def build_llama_serve_command(
     model: ModelSpec,
     server: ServerConfig,
@@ -1009,6 +1170,10 @@ def build_llama_serve_command(
                 cmd.extend(["--spec-draft-p-min", str(server.draft_p_min)])
         if "ngram-mod" in spec_types:
             cmd.extend(["--spec-ngram-mod-n-max", str(draft_n_max)])
+            # llama.cpp defaults --spec-ngram-mod-n-min to 48; scale it down when sweeping smaller n_max
+            # so partial n-gram matches shorter than n_max aren't discarded unless the user explicitly overrides it.
+            if draft_n_max < 48 and not _has_cli_flag(server.extra_args, "--spec-ngram-mod-n-min"):
+                cmd.extend(["--spec-ngram-mod-n-min", str(draft_n_max // 2)])
         if "ngram-simple" in spec_types:
             cmd.extend(["--spec-ngram-simple-size-m", str(draft_n_max)])
         if "ngram-map-k" in spec_types:

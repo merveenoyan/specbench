@@ -121,22 +121,96 @@ def is_quantized_label(quant: str | None) -> bool | None:
     return normalized not in _UNQUANTIZED_LABELS
 
 
-DRAFT_TOKEN_PRESETS: dict[str, tuple[int, ...]] = {
-    "default": (0, 4, 8, 12),
-    "spec-only": (4, 8, 12),
-    "fine": (0, 1, 2, 4, 8, 12, 16),
-}
-DEFAULT_DRAFT_TOKENS: list[int] = list(DRAFT_TOKEN_PRESETS["default"])
+def resolve_draft_tokens(value: str | list[int] | tuple[int, ...] | None) -> list[int] | None:
+    """Parse explicit draft-token counts from a comma-separated string or integer sequence.
 
-
-def resolve_draft_tokens(value: str | list[int] | tuple[int, ...]) -> list[int]:
-    """Resolve a draft-token preset name (e.g. 'default', 'spec-only') or integer list/CSV."""
+    Returns `None` when omitted/blank so the runner selects a method- and model-aware sweep.
+    """
+    if value is None:
+        return None
     if isinstance(value, str):
         stripped = value.strip()
-        if stripped in DRAFT_TOKEN_PRESETS:
-            return list(DRAFT_TOKEN_PRESETS[stripped])
-        return [int(part.strip()) for part in stripped.split(",") if part.strip()]
-    return [int(v) for v in value]
+        if not stripped:
+            return None
+        try:
+            values = [int(part.strip()) for part in stripped.split(",") if part.strip()]
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid draft_tokens value {value!r}. Expected comma-separated non-negative integers "
+                "(e.g. '0,3,7,15'), or omit draft_tokens for automatic spec-type selection."
+            ) from exc
+        if not values:
+            return None
+        return list(dict.fromkeys(values))
+    return list(dict.fromkeys(int(v) for v in value))
+
+
+def _dflash_recommended_tokens(block_size: int | None) -> list[int]:
+    """Return up to 4 draft lengths `[0, ..., block_size - 1]` suited to a DFlash block size."""
+    bs = 16 if block_size is None or block_size < 2 else int(block_size)
+    max_n = bs - 1
+    if max_n <= 3:
+        return list(range(0, max_n + 1))
+    if max_n == 7:
+        return [0, 3, 5, 7]
+    if max_n == 15:
+        return [0, 3, 7, 15]
+    if max_n == 31:
+        return [0, 7, 15, 31]
+
+    if max_n >= 11:
+        p1 = max(1, (max_n + 1) // 4 - 1)
+        p2 = max(p1 + 1, (max_n + 1) // 2 - 1)
+    else:
+        p1 = max(1, round(max_n / 3))
+        p2 = max(p1 + 1, round(2 * max_n / 3))
+    if p2 >= max_n:
+        p2 = max_n - 1
+    if p1 >= p2:
+        p1 = max(1, p2 - 1)
+    return list(dict.fromkeys([0, p1, p2, max_n]))
+
+
+def recommended_draft_tokens(
+    spec_type: str | None,
+    *,
+    block_size: int | None = None,
+    n_mtp_layers: int | None = None,
+    chained_mtp: bool = False,
+) -> list[int]:
+    """Return the recommended 4-point (or capped) draft-token sweep for a `--spec-type` and model config."""
+    primary = ""
+    if spec_type:
+        for part in spec_type.split(","):
+            key = part.strip().lower()
+            if key and key != "none":
+                primary = key
+                break
+
+    if primary in {"draft-dflash", "draft-dflash2", "draft-lilicorr"}:
+        return _dflash_recommended_tokens(block_size)
+
+    if primary == "draft-mtp":
+        if chained_mtp and n_mtp_layers is not None and n_mtp_layers >= 1:
+            max_n = int(n_mtp_layers)
+            if max_n <= 3:
+                return list(range(0, max_n + 1))
+            if max_n == 4:
+                return [0, 1, 2, 4]
+            mid = max(2, max_n // 2)
+            return list(dict.fromkeys([0, 1, mid, max_n]))
+        return [0, 1, 2, 4]
+
+    if primary in {"draft-eagle3", "draft-simple", "draft-dspark"}:
+        return [0, 3, 5, 7]
+
+    if primary in {"ngram-mod", "ngram-simple", "ngram-map-k", "ngram-map-k4v"}:
+        return [0, 16, 32, 64]
+
+    if primary == "ngram-cache":
+        return [0, 8]
+
+    return [0, 3, 5, 7]
 
 
 def _default_run_id() -> str:
@@ -392,11 +466,12 @@ class BenchmarkConfig(BaseModel):
 
     run_id: str = Field(default_factory=_default_run_id)
     model: ModelSpec
-    draft_tokens: list[int] = Field(
-        default_factory=lambda: list(DEFAULT_DRAFT_TOKENS),
+    draft_tokens: list[int] | None = Field(
+        default=None,
         description=(
-            "Draft token counts (--spec-draft-n-max) to sweep, or a preset name "
-            "('default'=[0,4,8,12], 'spec-only'=[4,8,12], 'fine'=[0,1,2,4,8,12,16]). "
+            "Optional explicit draft token counts (--spec-draft-n-max / ngram n-max) to sweep. "
+            "When omitted (None), specbench automatically selects a 4-value sweep tailored to "
+            "`spec_type` and the model/drafter config (e.g. [0, 3, 7, 15] for block_size=16 DFlash). "
             "Include 0 for baseline speedup and extra GPU memory measurement."
         ),
     )
@@ -418,13 +493,17 @@ class BenchmarkConfig(BaseModel):
     @field_validator("draft_tokens", mode="before")
     @classmethod
     def _coerce_draft_tokens(cls, value: Any) -> Any:
+        if value is None:
+            return None
         if isinstance(value, str):
             return resolve_draft_tokens(value)
         return value
 
     @field_validator("draft_tokens")
     @classmethod
-    def _validate_draft_tokens(cls, values: list[int]) -> list[int]:
+    def _validate_draft_tokens(cls, values: list[int] | None) -> list[int] | None:
+        if values is None:
+            return None
         if not values:
             raise ValueError("draft_tokens must contain at least one non-negative integer.")
         deduped: list[int] = []

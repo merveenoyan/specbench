@@ -10,14 +10,13 @@ from rich.table import Table
 
 from speculation_benchmark import PACKAGE_NAME, __version__
 from speculation_benchmark.config import (
-    DEFAULT_DRAFT_TOKENS,
-    DRAFT_TOKEN_PRESETS,
     BenchmarkConfig,
     GenerationConfig,
     ModelSpec,
     OutputConfig,
     ServerConfig,
     SuiteSpec,
+    recommended_draft_tokens,
     resolve_draft_tokens,
 )
 from speculation_benchmark.hf_jobs import (
@@ -66,9 +65,9 @@ def _parse_draft_tokens(raw: str) -> list[int]:
     try:
         values = resolve_draft_tokens(raw)
     except ValueError as exc:
-        presets = ", ".join(DRAFT_TOKEN_PRESETS)
         raise typer.BadParameter(
-            f"Expected a preset ({presets}) or comma-separated integers, e.g. '0,4,8,12'."
+            "Expected comma-separated non-negative integers, e.g. '0,3,7,15' "
+            "(or omit --draft-tokens for automatic spec-type selection)."
         ) from exc
     if not values:
         raise typer.BadParameter("Expected at least one draft token count.")
@@ -142,7 +141,7 @@ def _build_benchmark_config(
                 speculator_quant=speculator_quant,
                 no_mmproj=no_mmproj,
             ),
-            draft_tokens=_parse_draft_tokens(draft_tokens) if draft_tokens else list(DEFAULT_DRAFT_TOKENS),
+            draft_tokens=_parse_draft_tokens(draft_tokens) if draft_tokens else None,
             suites=suites,
             server=ServerConfig(),
             generation=GenerationConfig(),
@@ -239,7 +238,10 @@ def run_cmd(
         Optional[str],
         typer.Option(
             "--draft-tokens",
-            help="Preset ('default'=[0,4,8,12], 'spec-only'=[4,8,12], 'fine') or comma-separated ints.",
+            help=(
+                "Comma-separated non-negative ints (e.g. '0,3,7,15'). "
+                "Omit to auto-select a 4-value sweep from --spec-type and model config."
+            ),
         ),
     ] = None,
     suite: Annotated[
@@ -428,7 +430,13 @@ def hf_job_cmd(
     ] = False,
     draft_tokens: Annotated[
         Optional[str],
-        typer.Option("--draft-tokens", help="Preset ('default'=[0,4,8,12], 'spec-only', 'fine') or comma-separated ints."),
+        typer.Option(
+            "--draft-tokens",
+            help=(
+                "Comma-separated non-negative ints (e.g. '0,3,7,15'). "
+                "Omit to auto-select a 4-value sweep from --spec-type and model config."
+            ),
+        ),
     ] = None,
     suite: Annotated[
         Optional[list[str]],
@@ -532,7 +540,7 @@ def hf_job_cmd(
 
 @app.command("list-presets")
 def list_presets_cmd() -> None:
-    """List built-in prompt suite and draft-token presets."""
+    """List built-in prompt suite presets and automatic draft-token sweeps."""
     table = Table(title="Built-in Suite Presets")
     table.add_column("Preset", style="cyan")
     table.add_column("Kind")
@@ -542,11 +550,49 @@ def list_presets_cmd() -> None:
         table.add_row(f"preset:{preset.name}", preset.kind, preset.target, preset.description)
     console.print(table)
 
-    dt_table = Table(title="Draft Token Presets (--draft-tokens)")
-    dt_table.add_column("Preset", style="cyan")
-    dt_table.add_column("Values")
-    for name, vals in DRAFT_TOKEN_PRESETS.items():
-        dt_table.add_row(name, str(list(vals)))
+    dt_table = Table(title="Automatic Draft-Token Sweeps (when --draft-tokens is omitted)")
+    dt_table.add_column("Spec Type / Config", style="cyan")
+    dt_table.add_column("Sweep")
+    dt_table.add_column("Notes")
+    auto_rows = [
+        (
+            "draft-dflash / draft-dflash2 (block_size=16)",
+            str(recommended_draft_tokens("draft-dflash", block_size=16)),
+            "Auto-detected from GGUF dflash.block_size / startup logs; ends at block_size - 1",
+        ),
+        (
+            "draft-dflash / draft-dflash2 (block_size=8)",
+            str(recommended_draft_tokens("draft-dflash", block_size=8)),
+            "Auto-detected for block_size=8 drafters",
+        ),
+        (
+            "draft-dflash / draft-dflash2 (block_size=32)",
+            str(recommended_draft_tokens("draft-dflash", block_size=32)),
+            "Auto-detected for block_size=32 drafters",
+        ),
+        (
+            "draft-mtp (standard / in-file)",
+            str(recommended_draft_tokens("draft-mtp")),
+            "Chained multi-head drafters auto-cap at nextn_predict_layers",
+        ),
+        (
+            "draft-eagle3 / draft-simple / draft-dspark",
+            str(recommended_draft_tokens("draft-eagle3")),
+            "Stays within llama.cpp MMVQ_MAX_BATCH_SIZE=8 (batch = n_draft + 1)",
+        ),
+        (
+            "ngram-mod / ngram-simple / ngram-map-k*",
+            str(recommended_draft_tokens("ngram-mod")),
+            "Auto-lowers --spec-ngram-mod-n-min when n_max < 48",
+        ),
+        (
+            "ngram-cache",
+            str(recommended_draft_tokens("ngram-cache")),
+            "llama.cpp fixes ngram-cache n_draft=8",
+        ),
+    ]
+    for label, vals, note in auto_rows:
+        dt_table.add_row(label, vals, note)
     console.print(dt_table)
 
 

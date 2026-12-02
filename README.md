@@ -126,11 +126,19 @@ specbench inspect-suite preset:coding --capability coding --limit 5
 
 ## Draft Token Sweeps
 
-By default, `specbench` sweeps `--draft-tokens default` = **`[0, 4, 8, 12]`** (including `0` computes baseline speedup and memory delta automatically).
+When `--draft-tokens` is omitted (`draft_tokens: null` in YAML), `specbench` automatically picks a 4-value sweep (always starting with `0` for baseline speedup and memory delta) tailored to `--spec-type` and the loaded model's GGUF metadata:
 
-- `--draft-tokens spec-only` → `[4, 8, 12]`
-- `--draft-tokens fine` → `[0, 1, 2, 4, 8, 12, 16]`
-- `--draft-tokens 0,2,6,10,15` → custom list
+- **`draft-dflash` / `draft-dflash2`**: inspects `dflash.block_size` from the cached GGUF header (or runtime startup logs) and ends at `block_size - 1` (`block_size=16` → **`[0, 3, 7, 15]`**, `block_size=8` → **`[0, 3, 5, 7]`**, `block_size=32` → **`[0, 7, 15, 31]`**).
+- **`draft-mtp`**: **`[0, 1, 2, 4]`** for standard 1-head / in-file MTP (capped at `nextn_predict_layers` for chained multi-head draft files).
+- **`draft-eagle3` / `draft-simple` / `draft-dspark`**: **`[0, 3, 5, 7]`** (keeps verification batch `n_draft + 1` within `llama.cpp`'s `MMVQ_MAX_BATCH_SIZE = 8` fast path).
+- **`ngram-mod` / `ngram-simple` / `ngram-map-k*`**: **`[0, 16, 32, 64]`** (and automatically lowers `--spec-ngram-mod-n-min` when `n_max < 48` so small sweeps aren't discarded).
+- **`ngram-cache`**: **`[0, 8]`** (`llama.cpp` fixes `n_draft = 8`).
+
+To override with an explicit sweep, pass comma-separated non-negative integers:
+
+```bash
+specbench run -m <repo:quant> --spec-type draft-dflash --draft-tokens 0,3,7,15
+```
 
 <details>
 <summary>How <code>llama.cpp</code> block-size clamping is handled</summary>

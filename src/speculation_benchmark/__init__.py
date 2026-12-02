@@ -3,14 +3,13 @@
 from importlib.metadata import PackageNotFoundError, version
 
 from speculation_benchmark.config import (
-    DEFAULT_DRAFT_TOKENS,
-    DRAFT_TOKEN_PRESETS,
     BenchmarkConfig,
     GenerationConfig,
     ModelSpec,
     OutputConfig,
     ServerConfig,
     SuiteSpec,
+    recommended_draft_tokens,
     resolve_draft_tokens,
 )
 from speculation_benchmark.hf_jobs import HFJobOptions, build_hf_jobs_command, submit_hf_job
@@ -26,8 +25,6 @@ except PackageNotFoundError:
 __all__ = [
     "BenchmarkConfig",
     "BenchmarkRunResult",
-    "DEFAULT_DRAFT_TOKENS",
-    "DRAFT_TOKEN_PRESETS",
     "GenerationConfig",
     "HFJobOptions",
     "ModelSpec",
@@ -39,6 +36,7 @@ __all__ = [
     "build_hf_jobs_command",
     "generate_visualizations",
     "load_summary_rows",
+    "recommended_draft_tokens",
     "resolve_draft_tokens",
     "run_benchmark",
     "submit_hf_job",
