@@ -1,6 +1,6 @@
 # `specbench`
 
-Benchmark **speculative decoding** in [`llama.cpp`](https://github.com/ggml-org/llama.cpp) across draft lengths and task domains, push results to Hugging Face Hub, and plot dashboards to find the fastest setup for your hardware.
+Benchmark **speculative decoding drafter parameters** in [`llama.cpp`](https://github.com/ggml-org/llama.cpp) across draft lengths and task domains, push results to Hugging Face Hub, and plot dashboards. Find the fastest setup for your hardware. specbench also picks draft lengths to search for based on the speculative decoder type and configuration.
 
 https://github.com/user-attachments/assets/43c08a8e-29a5-46ff-8a32-92d078f5dd41
 
