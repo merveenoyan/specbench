@@ -20,7 +20,7 @@ PACKAGE_NAME = "specbench-cli"
 try:
     __version__ = version(PACKAGE_NAME)
 except PackageNotFoundError:
-    __version__ = "0.1.2"
+    __version__ = "0.1.3"
 
 __all__ = [
     "BenchmarkConfig",

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "specbench-cli"
-version = "0.1.2"
+version = "0.1.3"
 description = "Benchmark llama.cpp speculative decoding token acceptance rates, speedup, and memory overhead across draft lengths and task suites."
 readme = "README.md"
 license = "Apache-2.0"
